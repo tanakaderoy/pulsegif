@@ -28,6 +28,7 @@ coverage/
 docs/
 flutter_app/
 test/
+ops/
 tmp/
 .github/
 eslint.config.*
