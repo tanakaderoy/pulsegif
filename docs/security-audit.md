@@ -142,7 +142,17 @@ All new backend error codes added to `ERROR_MESSAGES` in `src/ssrf.js` (`FORBIDD
 
 ---
 
-## 8. Verification Checklist
+## 8. Telemetry & Privacy Note
+
+PulseGIF emits compact structured JSON logs to stdout for Cloud Logging and Cloud Monitoring without third-party analytics SDKs, cookies, or client-side trackers:
+- **Logged:** coarse route label (`/api/health`, `/api/resolve`, `/api/convert`, `/api/download`, `/download/pulsegif.apk`, `page`, `asset`, `other`), HTTP method, status code, latency, byte count, `bot` boolean, daily rotating 16-hex-char `HMAC-SHA256` visitor hash (`VISITOR_HASH_SECRET` + normalized IP bucket + coarse UA family + UTC date `YYYY-MM-DD`), optional Cloud Trace correlation ID, and aggregate event fields (`page_view`, `resolve`, `convert`, `download_mp4`, `apk_download`, `rate_limited`).
+- **Never logged:** raw IP addresses, full X/Twitter URLs or tweet IDs, author handles, query strings, request bodies, or full `User-Agent` strings. Any `ffmpeg` stderr lines written on failure redact URLs and temp filenames.
+- **Bot traffic:** Requests with empty UAs or matching common crawler/monitor patterns still receive normal responses (subject to rate limits), but analytics events are skipped.
+- **Hardening intact:** CSP (`default-src 'self' ...`), `Referrer-Policy: no-referrer`, CORS/Origin checks, rate limits, and bans are unchanged.
+
+---
+
+## 9. Verification Checklist
 
 Run the full lint and test suite after changes:
 
@@ -163,4 +173,5 @@ Automated test coverage in `test/server.test.js` verifies:
 - Raw path traversal (`403`), null-byte (`400`), and malformed percent-encoding (`400`) rejection + strike tracking
 - Resolve cache (`5m` success TTL, `60s` 404 negative cache, non-cached `502`, deep-clone isolation, LRU cap) and single-flight deduplication
 - Real two-pass `ffmpeg-static` conversion with `-protocol_whitelist file`
+- Structured JSON request/analytics logging, daily rotating HMAC `visitorHash`, bot filtering, Cloud Trace correlation, and zero PII/URL/UA leakage
 - Full backend + frontend banned-term copy audit
