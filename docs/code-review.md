@@ -171,3 +171,36 @@ All **9 `P1` findings** and **10 targeted `P2` improvements** from the initial r
 | Flutter Web Paste → Get GIF fix (focus, `IgnorePointer`, `MediaQuery`, scroll clamp, `ErrorWidget`, parity) | **Pass (P2 notes)** | Clean; `P2-A1` (`ensureSemantics()`) & `P2-A2` (server zero-width strip). |
 
 **Addendum 2 Verdict: `CHANGES_REQUESTED`** (`0` P0 · `2` P1 · `6` P2)
+
+---
+
+## Code Review Addendum 3 (`chore/host-apk-on-github-releases`)
+
+| Field | Value |
+| --- | --- |
+| **Addendum Date** | 2026-12-23 |
+| **Verdict** | **`APPROVED`** (`0` P0 · `0` P1 · `3` P2 polish groups) |
+| **Prior `P1`s** | `P1-A1` (`server.js:536` cross-site allowlisted `Origin`) & `P1-A2` (`package.json:25-27` `trustedDependencies: ["ffmpeg-static"]`) **verified FIXED** |
+
+### Prioritized Findings
+
+#### `P1`
+None.
+
+#### `P2`
+1. **`P2-B1` · Flaky `globalActive === 0` assertions in `test/server.test.js:1738-1741, 1759-1762`**
+   - `fetch()` resolves on HTTP **response headers**, before the server finishes piping `fakeGif` / ending the response and invoking `res.once('finish')` / `res.once('close')` → `slot.release()` (`server.js:203-207`). Under concurrent CPU load (e.g. parallel `flutter test`), `globalActive` can still read `2` when checked right after `Promise.all([c1, c2, cOther])`.
+   - **Fix:** Consume bodies (`await Promise.all(convResults.map((r) => r.arrayBuffer()))` and same for `mp4Results`) and yield/poll briefly until `globalActive === 0`. Optionally replace the `setTimeout(25)` waits on lines `1719, 1736, 1751` with entry-promise gates.
+2. **`P2-B2` · `.github/workflows/release-apk.yml` Minor Hardening & Edge Cases**
+   - **Prereleases:** `push.tags: ['v*']` triggers on `v1.1.0-rc.1`; without `--prerelease` (when `TAG` contains `-`), GitHub marks it **latest**, redirecting `/releases/latest/download/pulsegif.apk` to a prerelease.
+   - **`workflow_dispatch` target:** Pass `--target "$COMMIT_SHA"` (via `env: COMMIT_SHA: ${{ github.sha }}`) to `gh release create` so the tag matches the built commit if dispatched from a non-default branch.
+   - **Re-run notes:** On `--clobber` upload (`line 95`), also run `gh release edit "$TAG" --notes "$NOTES"` so the SHA-256 and byte count stay in sync.
+   - **Hygiene & free-tier guard:** Add `timeout-minutes: 25` on the job, move `permissions: contents: write` to job scope (top-level `contents: read`), and add `persist-credentials: false` on `actions/checkout@v4`.
+3. **`P2-B3` · Tiny Hygiene Notes (`server.js:121-137`, `docs/security-audit.md:160`)**
+   - `normalizeApkReleaseUrl` allows `https://@github.com/...` because `username`/`password` are empty (harmless: `new URL(...).toString()` strips `@`); rejecting `@` in the authority substring keeps parity with `src/ssrf.js`.
+   - Minor doc wording in `docs/security-audit.md:160` (`"cross-site APK download allowance"` → `"redirect"`).
+
+#### LGTM
+- **Redirect security (`server.js:121-137, 780-801`):** `apkReleaseUrl` is server-env config only (no open redirect from user input), enforces `https:`, non-empty hostname, no credentials, and rejects all ASCII control chars (`<= 0x1f`, `0x7f` — blocks CRLF injection); returns JSON `404 NOT_FOUND` when disabled/invalid; emits `302`, `Location`, `Cache-Control: no-cache`, `CORP: cross-origin`, and plain-text body; throttled by `10/15m` IP + `60/15m` global limiters.
+- **Workflow safety & compatibility (`.github/workflows/release-apk.yml`):** Zero shell/script injection (all expressions passed via `env:`, `TAG` validated against `^v[0-9A-Za-z._-]+$`, heredoc `EOF` unindents cleanly to col 0); Temurin Java 21 + Flutter `3.50.0` `stable` match local setup; `~/.gradle/gradle.properties` (`-Xmx4G -XX:MaxMetaspaceSize=1G`) overrides project `gradle.properties` via Gradle precedence.
+- **Cleanup & packaging:** `.gcloudignore` excludes `*.apk`, `public/downloads/`, `.github/`, `eslint.config.*`, `*.gif`, `upload/`, `LICENSE`; `public/downloads/` removed from disk; zero stale `apkGlobalGuard`/`apkMaxConcurrent`/`public/downloads`/`application/vnd.android.package-archive` references remain across server, src, tests, README, or security-audit docs; no copy-audit regressions.
