@@ -16,19 +16,19 @@ Paste any public X/Twitter post link to preview and download a **true looping `.
   - **Original:** long edge capped at 860 px with full palette quality.
   - **Compact:** long edge capped at 400 px (with a 75% floor so small clips still shrink), 128-color palette, and Bayer dithering for noticeably smaller files.
 - **Quote-tweet & multi-media support:** Automatically falls back one level to quoted posts when the outer post has no video/GIF, and lets you switch between multiple clips.
-- **Hardened media proxy:** Strict URL parsing, SSRF IP/CIDR allow-blocking (IPv4 & IPv6), DNS pinning on every hop, redirect cap, payload/size caps, concurrency queue limits, and automatic temp-file cleanup.
-- **Responsive Flutter client (Web & Android):** Adaptive light/dark **Cobalt Blue** theme (`#0B57D0` light / `#58A6FF` dark), keyboard navigation, accessibility semantics, and `ACTION_SEND` share-intent support on Android.
+- **Hardened media proxy & abuse resilience:** Strict URL parsing, SSRF IP/CIDR allow-blocking (IPv4 & IPv6), DNS pinning on every hop, FFmpeg `-protocol_whitelist file`, multi-tier per-IP + global rate limiting (with IPv6 `/64` bucketing and `RateLimit-*` headers), per-IP concurrency caps, APK download throttling, escalating strike-based temporary IP bans, strict Origin/`Sec-Fetch-Site`/CORS/CSRF checks, CSP/HSTS/Permissions-Policy headers, resolve caching with single-flight deduplication, and automatic temp-file cleanup.
+- **Responsive Flutter client (Web & Android):** Adaptive light/dark **Cobalt Blue** theme (`#0B57D0` light / `#58A6FF` dark), keyboard navigation, accessibility support, and `ACTION_SEND` share-intent support on Android.
 - **Cache-busted static serving:** `server.js` hashes `main.dart.js` once at startup and serves `index.html` and `flutter_bootstrap.js` with `Cache-Control: no-cache` and matching `?v=<hash>` query strings.
 
 ## Project Layout
 
 | Path | Description |
 | --- | --- |
-| `server.js` | Express server, rate limiter, API routes, cache-busted static serving, and `/download/pulsegif.apk` route |
-| `src/` | `url-parser.js`, `ssrf.js`, `resolver.js`, and `converter.js` |
-| `test/` | Node.js built-in test runner suite (`server.test.js`), including real `ffmpeg-static` conversion and UI copy-audit tests |
+| `server.js` | Express server, security middleware, API routes, cache-busted static serving, and `/download/pulsegif.apk` route |
+| `src/` | `security.js`, `url-parser.js`, `ssrf.js`, `resolver.js`, and `converter.js` |
+| `test/` | Node.js built-in test runner suite (`server.test.js`), including real `ffmpeg-static` conversion, abuse-resilience, and UI copy-audit tests |
 | `flutter_app/` | Flutter Web & Android client (`lib/`, `test/`, `web/`, `android/`) |
-| `docs/` | Product, design, architecture, code review, and QA documentation |
+| `docs/` | Product, design, architecture, security audit, code review, and QA documentation |
 | `.github/` | GitHub Actions CI workflow and pull request template |
 
 ## Local Development
@@ -98,6 +98,7 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy x-gif-saver \
 - [Product Requirements (PRD)](docs/prd.md)
 - [Design System](docs/design-system.md)
 - [Architecture](docs/architecture.md)
+- [Security Audit & Abuse Resilience](docs/security-audit.md)
 - [Code Review Report](docs/code-review.md)
 - [QA Report](docs/qa-report.md)
 - [Contributing Guide](CONTRIBUTING.md)
