@@ -1,0 +1,51 @@
+name: Uptime Check
+
+# Free uptime monitoring for the live web app (public repo => free Actions minutes).
+# A failed run makes GitHub email the person who last changed this schedule.
+# Notes: scheduled runs can start a few minutes late, and GitHub pauses schedules
+# after 60 days without repository activity.
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *' # every 15 min, off the top of the hour
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Live health check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BASE_URL: https://pulsegif.cloud.run
+      # Contains "monitor" so the app classifies it as a bot (excluded from analytics).
+      USER_AGENT: PulseGIF-Uptime-Monitor
+    steps:
+      - name: Check health, home page, and APK redirect
+        run: |
+          set -u
+          check() {
+            local health home apk
+            health="$(curl -sS --max-time 30 -A "$USER_AGENT" "$BASE_URL/api/health" || true)"
+            home="$(curl -sS -o /dev/null --max-time 30 -A "$USER_AGENT" -w '%{http_code}' "$BASE_URL/" || true)"
+            apk="$(curl -sS -o /dev/null --max-time 30 -A "$USER_AGENT" -w '%{http_code}' "$BASE_URL/download/pulsegif.apk" || true)"
+            echo "health=${health:-<no response>} home=${home:-000} apk=${apk:-000}"
+            [ "$(jq -c . <<<"$health" 2>/dev/null)" = '{"status":"ok","ffmpeg":true}' ] \
+              && [ "$home" = "200" ] && [ "$apk" = "302" ]
+          }
+          # Retry so a single cold start or network blip does not page anyone.
+          for attempt in 1 2 3; do
+            if check; then
+              echo "PulseGIF is up (attempt $attempt)."
+              exit 0
+            fi
+            [ "$attempt" -lt 3 ] && sleep 30
+          done
+          echo "::error title=PulseGIF is down::$BASE_URL failed 3 checks in a row"
+          exit 1
