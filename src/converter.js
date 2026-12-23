@@ -304,6 +304,8 @@ function createConverterPool({
         '1',
         '-t',
         String(capSec),
+        '-protocol_whitelist',
+        'file',
         '-i',
         inPath,
         '-vf',
@@ -328,8 +330,12 @@ function createConverterPool({
         '1',
         '-t',
         String(capSec),
+        '-protocol_whitelist',
+        'file',
         '-i',
         inPath,
+        '-protocol_whitelist',
+        'file',
         '-i',
         palettePath,
         '-lavfi',
@@ -406,6 +412,10 @@ function createConverterPool({
   }
 
   function killAllActive() {
+    while (waitQueue.length > 0) {
+      const waiter = waitQueue.shift();
+      waiter.reject(appError(503, 'SERVER_BUSY', { retryAfter: 5 }));
+    }
     for (const child of activeChildren) {
       try {
         child.kill('SIGKILL');

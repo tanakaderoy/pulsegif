@@ -1,12 +1,18 @@
 'use strict';
 
 const { appError, assertSafeTwimgUrl } = require('./ssrf');
+const { DEFAULT_MAX_MEDIA_URL_LENGTH, hasAsciiControlChar } = require('./security');
 
 const FX_BASE = 'https://api.fxtwitter.com/status/';
 const VX_BASE = 'https://api.vxtwitter.com/Twitter/status/';
 const UPSTREAM_USER_AGENT = 'Mozilla/5.0 (compatible; PulseGif/1.0)';
 const UPSTREAM_TIMEOUT_MS = 10_000;
 const MAX_UPSTREAM_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_MEDIA_ITEMS = 20;
+const MAX_AUTHOR_NAME_LENGTH = 120;
+const MAX_RESOLVE_CACHE_ENTRIES = 200;
+const RESOLVE_CACHE_TTL_MS = 5 * 60_000;
+const RESOLVE_NOT_FOUND_TTL_MS = 60_000;
 const TWEET_ID_RE = /^\d{10,25}$/;
 
 const DURATION_LIMIT_SEC = Object.freeze({
@@ -25,24 +31,32 @@ function sanitizeHandle(raw) {
   return cleaned || 'post';
 }
 
-function sanitizeAvatarUrl(raw) {
+function sanitizeAuthorName(raw, fallbackHandle) {
+  if (typeof raw !== 'string') return fallbackHandle;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallbackHandle;
+  return trimmed.slice(0, MAX_AUTHOR_NAME_LENGTH);
+}
+
+function sanitizeHttpsImageUrl(raw) {
   if (typeof raw !== 'string' || !raw.trim()) return null;
+  if (raw.length > DEFAULT_MAX_MEDIA_URL_LENGTH || hasAsciiControlChar(raw)) return null;
   try {
     const parsed = new URL(raw.trim());
-    return parsed.protocol === 'https:' ? parsed.toString() : null;
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username !== '' || parsed.password !== '') return null;
+    return parsed.toString();
   } catch {
     return null;
   }
 }
 
+function sanitizeAvatarUrl(raw) {
+  return sanitizeHttpsImageUrl(raw);
+}
+
 function sanitizeThumbnailUrl(raw) {
-  if (typeof raw !== 'string' || !raw.trim()) return null;
-  try {
-    const parsed = new URL(raw.trim());
-    return parsed.protocol === 'https:' ? parsed.toString() : null;
-  } catch {
-    return null;
-  }
+  return sanitizeHttpsImageUrl(raw);
 }
 
 function safeMp4OrNull(raw) {
@@ -96,6 +110,9 @@ function extractFxMediaList(tweet) {
   const items = [];
 
   for (const m of mediaAll) {
+    if (items.length >= MAX_MEDIA_ITEMS) {
+      break;
+    }
     if (!m || (m.type !== 'gif' && m.type !== 'video')) {
       continue;
     }
@@ -186,9 +203,7 @@ function parseFxPayload(data, requestedTweetId) {
         isQuotedFallback: false,
         hasSkippedPhotos: outer.hasSkippedPhotos,
         author: {
-          name: typeof tweet.author?.name === 'string' && tweet.author.name.trim()
-            ? tweet.author.name.trim()
-            : handle,
+          name: sanitizeAuthorName(tweet.author?.name, handle),
           handle,
           avatarUrl: sanitizeAvatarUrl(tweet.author?.avatar_url),
         },
@@ -212,9 +227,7 @@ function parseFxPayload(data, requestedTweetId) {
           isQuotedFallback: true,
           hasSkippedPhotos: outer.hasSkippedPhotos || quoted.hasSkippedPhotos,
           author: {
-            name: typeof tweet.quote.author?.name === 'string' && tweet.quote.author.name.trim()
-              ? tweet.quote.author.name.trim()
-              : handle,
+            name: sanitizeAuthorName(tweet.quote.author?.name, handle),
             handle,
             avatarUrl: sanitizeAvatarUrl(tweet.quote.author?.avatar_url),
           },
@@ -242,6 +255,9 @@ function extractVxMediaList(node) {
   const items = [];
 
   for (const m of mediaExtended) {
+    if (items.length >= MAX_MEDIA_ITEMS) {
+      break;
+    }
     if (!m || (m.type !== 'gif' && m.type !== 'video')) {
       continue;
     }
@@ -281,9 +297,7 @@ function parseVxPayload(data, requestedTweetId) {
         isQuotedFallback: false,
         hasSkippedPhotos: outer.hasSkippedPhotos,
         author: {
-          name: typeof data.user_name === 'string' && data.user_name.trim()
-            ? data.user_name.trim()
-            : handle,
+          name: sanitizeAuthorName(data.user_name, handle),
           handle,
           avatarUrl: sanitizeAvatarUrl(data.user_profile_image_url),
         },
@@ -307,9 +321,7 @@ function parseVxPayload(data, requestedTweetId) {
           isQuotedFallback: true,
           hasSkippedPhotos: outer.hasSkippedPhotos || quoted.hasSkippedPhotos,
           author: {
-            name: typeof data.qrt.user_name === 'string' && data.qrt.user_name.trim()
-              ? data.qrt.user_name.trim()
-              : handle,
+            name: sanitizeAuthorName(data.qrt.user_name, handle),
             handle,
             avatarUrl: sanitizeAvatarUrl(data.qrt.user_profile_image_url),
           },
@@ -402,7 +414,138 @@ function mapFailurePrecedence(statuses) {
   return appError(502, 'UPSTREAM_UNAVAILABLE');
 }
 
-async function resolveTweetMedia(tweetId, { fetchFn = globalThis.fetch } = {}) {
+function createResolveCache({
+  maxEntries = MAX_RESOLVE_CACHE_ENTRIES,
+  successTtlMs = RESOLVE_CACHE_TTL_MS,
+  notFoundTtlMs = RESOLVE_NOT_FOUND_TTL_MS,
+  pruneIntervalMs = 60_000,
+  nowFn = () => Date.now(),
+} = {}) {
+  const entries = new Map();
+  const inFlight = new Map();
+  const safeMax = Math.max(1, Number(maxEntries) || MAX_RESOLVE_CACHE_ENTRIES);
+
+  function prune(now) {
+    for (const [key, entry] of entries) {
+      if (entry.expiresAt <= now) {
+        entries.delete(key);
+      }
+    }
+  }
+
+  const timer = setInterval(() => prune(nowFn()), Math.max(1_000, pruneIntervalMs));
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+
+  function setEntry(key, value) {
+    const now = nowFn();
+    if (!entries.has(key) && entries.size >= safeMax) {
+      prune(now);
+      while (entries.size >= safeMax) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+    }
+    entries.delete(key);
+    entries.set(key, value);
+  }
+
+  function getEntry(key) {
+    const entry = entries.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= nowFn()) {
+      entries.delete(key);
+      return null;
+    }
+    entries.delete(key);
+    entries.set(key, entry);
+    return entry;
+  }
+
+  function get(tweetId) {
+    const entry = getEntry(tweetId);
+    if (!entry) return null;
+    if (entry.kind === 'ok') {
+      return { kind: 'ok', payload: structuredClone(entry.payload) };
+    }
+    return { kind: 'not_found' };
+  }
+
+  function setSuccess(tweetId, payload) {
+    setEntry(tweetId, {
+      kind: 'ok',
+      payload: structuredClone(payload),
+      expiresAt: nowFn() + successTtlMs,
+    });
+  }
+
+  function setNotFound(tweetId) {
+    setEntry(tweetId, {
+      kind: 'not_found',
+      expiresAt: nowFn() + notFoundTtlMs,
+    });
+  }
+
+  async function runSingleFlight(tweetId, loader) {
+    const cached = get(tweetId);
+    if (cached) {
+      if (cached.kind === 'ok') {
+        return cached.payload;
+      }
+      throw appError(404, 'POST_NOT_FOUND');
+    }
+
+    const existing = inFlight.get(tweetId);
+    if (existing) {
+      return structuredClone(await existing);
+    }
+
+    const promise = (async () => {
+      try {
+        const payload = await loader();
+        setSuccess(tweetId, payload);
+        return payload;
+      } catch (err) {
+        if (err && err.status === 404 && err.code === 'POST_NOT_FOUND') {
+          setNotFound(tweetId);
+        }
+        throw err;
+      }
+    })();
+
+    if (inFlight.size < safeMax) {
+      inFlight.set(tweetId, promise);
+      const clearInFlight = () => {
+        if (inFlight.get(tweetId) === promise) {
+          inFlight.delete(tweetId);
+        }
+      };
+      promise.then(clearInFlight, clearInFlight);
+    }
+
+    return structuredClone(await promise);
+  }
+
+  return {
+    get,
+    setSuccess,
+    setNotFound,
+    runSingleFlight,
+    clear: () => {
+      entries.clear();
+      inFlight.clear();
+    },
+    size: () => entries.size,
+    inFlightSize: () => inFlight.size,
+    stop: () => clearInterval(timer),
+  };
+}
+
+const defaultResolveCache = createResolveCache();
+
+async function fetchTweetMediaUncached(tweetId, fetchFn) {
   const failureStatuses = [];
   let sawQuoteUnavailable = false;
   let sawValidEmptyPost = false;
@@ -456,8 +599,25 @@ async function resolveTweetMedia(tweetId, { fetchFn = globalThis.fetch } = {}) {
   throw mapFailurePrecedence(failureStatuses);
 }
 
+async function resolveTweetMedia(tweetId, { fetchFn = globalThis.fetch, cache } = {}) {
+  const useCustomFetch = fetchFn !== globalThis.fetch;
+  const activeCache = cache === undefined
+    ? (useCustomFetch ? null : defaultResolveCache)
+    : (cache || null);
+
+  if (!activeCache) {
+    return fetchTweetMediaUncached(tweetId, fetchFn);
+  }
+  return activeCache.runSingleFlight(tweetId, () => fetchTweetMediaUncached(tweetId, fetchFn));
+}
+
 module.exports = {
   DURATION_LIMIT_SEC,
+  MAX_RESOLVE_CACHE_ENTRIES,
+  RESOLVE_CACHE_TTL_MS,
+  RESOLVE_NOT_FOUND_TTL_MS,
+  createResolveCache,
+  defaultResolveCache,
   parseFxPayload,
   parseVxPayload,
   resolveTweetMedia,

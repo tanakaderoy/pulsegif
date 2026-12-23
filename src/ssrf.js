@@ -5,13 +5,29 @@ const fs = require('node:fs');
 const https = require('node:https');
 const net = require('node:net');
 
+const {
+  DEFAULT_MAX_MEDIA_URL_LENGTH,
+  createConcurrencyGuard,
+  hasAsciiControlChar,
+  parseIpv4Octets,
+  parseIpv6Hextets,
+  stripAsciiControlChars,
+} = require('./security');
+
 const MAX_MP4_BYTES = 30 * 1024 * 1024;
+const MAX_MEDIA_URL_LENGTH = DEFAULT_MAX_MEDIA_URL_LENGTH;
+const MAX_CONCURRENT_MP4_PROXY = 4;
 const MAX_REDIRECTS = 3;
 const IDLE_TIMEOUT_MS = 15_000;
 const HEADER_TIMEOUT_MS = 20_000;
 const TOTAL_TIMEOUT_MS = 25_000;
 const TWIMG_SUBDOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.twimg\.com$/;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+const defaultMp4ProxyGuard = createConcurrencyGuard({
+  maxPerIp: 0,
+  maxGlobal: MAX_CONCURRENT_MP4_PROXY,
+});
 
 class AppError extends Error {
   constructor(status, code, message, extra = {}) {
@@ -53,6 +69,10 @@ const ERROR_MESSAGES = Object.freeze({
     'Please wait a few seconds and try again. Everything stays free — we just pace requests so it stays fast for everyone.',
   CONVERSION_TIMEOUT:
     'There may be a temporary connection hiccup. Please check your connection and try again in a moment.',
+  FORBIDDEN: "This request isn't allowed from here. Please open PulseGIF directly and try again.",
+  METHOD_NOT_ALLOWED: "That action isn't supported here. Please refresh and try again.",
+  URI_TOO_LONG: 'That link is too long to open. Please paste a shorter X post link.',
+  UNSUPPORTED_MEDIA_TYPE: "Something in this request wasn't valid. Refresh and try again.",
   INTERNAL_ERROR: 'Something went wrong on our end. Please try again in a moment.',
 });
 
@@ -66,6 +86,9 @@ function appError(status, code, extra = {}) {
  */
 function assertSafeTwimgUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw appError(400, 'INVALID_MEDIA_URL');
+  }
+  if (rawUrl.length > MAX_MEDIA_URL_LENGTH || hasAsciiControlChar(rawUrl)) {
     throw appError(400, 'INVALID_MEDIA_URL');
   }
 
@@ -113,25 +136,6 @@ function assertSafeTwimgUrl(rawUrl) {
   return parsed;
 }
 
-function parseIpv4Octets(address) {
-  const parts = address.split('.');
-  if (parts.length !== 4) {
-    return null;
-  }
-  const octets = [];
-  for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) {
-      return null;
-    }
-    const n = Number(part);
-    if (n < 0 || n > 255) {
-      return null;
-    }
-    octets.push(n);
-  }
-  return octets;
-}
-
 function isPublicIpv4Octets(octets) {
   const [a, b, c] = octets;
   if (a === 0) return false; // 0.0.0.0/8
@@ -148,62 +152,6 @@ function isPublicIpv4Octets(octets) {
   if (a === 203 && b === 0 && c === 113) return false; // 203.0.113.0/24 (TEST-NET-3)
   if (a >= 224) return false; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
   return true;
-}
-
-function parseIpv6Hextets(rawAddress) {
-  if (rawAddress.includes('%')) {
-    return null; // Reject zone IDs
-  }
-  let addr = rawAddress.toLowerCase();
-  let embeddedIpv4 = null;
-  const lastColon = addr.lastIndexOf(':');
-  if (lastColon !== -1 && addr.includes('.')) {
-    const v4Part = addr.slice(lastColon + 1);
-    const octets = parseIpv4Octets(v4Part);
-    if (!octets) {
-      return null;
-    }
-    embeddedIpv4 = [
-      (octets[0] << 8) | octets[1],
-      (octets[2] << 8) | octets[3],
-    ];
-    addr = `${addr.slice(0, lastColon + 1)}0:0`;
-  }
-
-  const halves = addr.split('::');
-  if (halves.length > 2) {
-    return null;
-  }
-
-  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
-  const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
-
-  if (halves.length === 1 && left.length !== 8) {
-    return null;
-  }
-  if (halves.length === 2 && left.length + right.length >= 8) {
-    return null;
-  }
-
-  const zerosCount = halves.length === 2 ? 8 - (left.length + right.length) : 0;
-  const parts = [...left, ...Array(zerosCount).fill('0'), ...right];
-  if (parts.length !== 8) {
-    return null;
-  }
-
-  const hextets = [];
-  for (const part of parts) {
-    if (!/^[0-9a-f]{1,4}$/.test(part)) {
-      return null;
-    }
-    hextets.push(Number.parseInt(part, 16));
-  }
-
-  if (embeddedIpv4) {
-    hextets[6] = embeddedIpv4[0];
-    hextets[7] = embeddedIpv4[1];
-  }
-  return hextets;
 }
 
 function isPublicIp(address) {
@@ -546,138 +494,163 @@ async function downloadTwimgToFile(initialUrl, destPath, options = {}) {
   });
 }
 
-async function proxyTwimgStream(initialUrl, clientRes, { filename, signal, ...options } = {}) {
-  const { req, res: upstreamRes } = await performSafeMediaRequest(initialUrl, {
-    ...options,
-    signal,
-  });
+async function proxyTwimgStream(
+  initialUrl,
+  clientRes,
+  { filename, signal, concurrencyGuard = defaultMp4ProxyGuard, ...options } = {},
+) {
+  let slot = null;
+  if (concurrencyGuard && typeof concurrencyGuard.acquire === 'function') {
+    slot = concurrencyGuard.acquire(null);
+    if (!slot.ok) {
+      throw appError(503, 'SERVER_BUSY', { retryAfter: slot.retryAfter || 5 });
+    }
+  }
 
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let headerSent = false;
-    let bytesReceived = 0;
-    let initialChunks = [];
-    let initialBytes = 0;
-    let idleTimer = null;
-    let onDrain = null;
+  const safeFilename =
+    stripAsciiControlChars(String(filename || 'pulsegif.mp4'))
+      .replace(/["\\]/g, '')
+      .slice(0, 128) || 'pulsegif.mp4';
 
-    const resetIdleTimer = () => {
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(() => {
-        fail(appError(504, 'CONVERSION_TIMEOUT'));
-      }, IDLE_TIMEOUT_MS);
-      if (typeof idleTimer.unref === 'function') idleTimer.unref();
-    };
+  try {
+    const { req, res: upstreamRes } = await performSafeMediaRequest(initialUrl, {
+      ...options,
+      signal,
+    });
 
-    const cleanup = () => {
-      clearTimeout(wallTimer);
-      if (idleTimer) {
-        clearTimeout(idleTimer);
-        idleTimer = null;
-      }
-      if (signal) signal.removeEventListener('abort', onAbort);
-      if (onDrain) {
-        clientRes.removeListener('drain', onDrain);
-        onDrain = null;
-      }
-      clientRes.removeListener('close', onClientClose);
-    };
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      let headerSent = false;
+      let bytesReceived = 0;
+      let initialChunks = [];
+      let initialBytes = 0;
+      let idleTimer = null;
+      let onDrain = null;
 
-    const fail = (err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (!upstreamRes.destroyed) upstreamRes.destroy();
-      if (!req.destroyed) req.destroy();
-      if (!headerSent && !clientRes.headersSent) {
-        reject(err);
-      } else {
-        if (!clientRes.destroyed) clientRes.destroy();
-        resolve({ bytes: bytesReceived });
-      }
-    };
+      const resetIdleTimer = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          fail(appError(504, 'CONVERSION_TIMEOUT'));
+        }, IDLE_TIMEOUT_MS);
+        if (typeof idleTimer.unref === 'function') idleTimer.unref();
+      };
 
-    const onAbort = () => fail(appError(502, 'UPSTREAM_UNAVAILABLE'));
-    const onClientClose = () => {
-      if (!clientRes.writableEnded) {
-        fail(appError(502, 'UPSTREAM_UNAVAILABLE'));
-      }
-    };
+      const cleanup = () => {
+        clearTimeout(wallTimer);
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+        if (signal) signal.removeEventListener('abort', onAbort);
+        if (onDrain) {
+          clientRes.removeListener('drain', onDrain);
+          onDrain = null;
+        }
+        clientRes.removeListener('close', onClientClose);
+      };
 
-    const wallTimer = setTimeout(() => fail(appError(504, 'CONVERSION_TIMEOUT')), TOTAL_TIMEOUT_MS);
-    if (typeof wallTimer.unref === 'function') wallTimer.unref();
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (!upstreamRes.destroyed) upstreamRes.destroy();
+        if (!req.destroyed) req.destroy();
+        if (!headerSent && !clientRes.headersSent) {
+          reject(err);
+        } else {
+          if (!clientRes.destroyed) clientRes.destroy();
+          resolve({ bytes: bytesReceived });
+        }
+      };
 
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    clientRes.on('close', onClientClose);
-    resetIdleTimer();
+      const onAbort = () => fail(appError(502, 'UPSTREAM_UNAVAILABLE'));
+      const onClientClose = () => {
+        if (!clientRes.writableEnded) {
+          fail(appError(502, 'UPSTREAM_UNAVAILABLE'));
+        }
+      };
 
-    const writeMp4Headers = () => {
-      headerSent = true;
-      clientRes.status(200);
-      clientRes.setHeader('Content-Type', 'video/mp4');
-      clientRes.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-      clientRes.setHeader('Cache-Control', 'no-store');
-      if (upstreamRes.headers['content-length']) {
-        clientRes.setHeader('Content-Length', upstreamRes.headers['content-length']);
-      }
-    };
+      const wallTimer = setTimeout(() => fail(appError(504, 'CONVERSION_TIMEOUT')), TOTAL_TIMEOUT_MS);
+      if (typeof wallTimer.unref === 'function') wallTimer.unref();
 
-    upstreamRes.on('data', (chunk) => {
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      clientRes.on('close', onClientClose);
       resetIdleTimer();
-      bytesReceived += chunk.length;
-      if (bytesReceived > MAX_MP4_BYTES) {
-        fail(appError(422, 'MEDIA_TOO_LARGE'));
-        return;
-      }
 
-      if (!headerSent) {
-        initialChunks.push(chunk);
-        initialBytes += chunk.length;
-        if (initialBytes < 8) {
+      const writeMp4Headers = () => {
+        headerSent = true;
+        clientRes.status(200);
+        clientRes.setHeader('Content-Type', 'video/mp4');
+        clientRes.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+        clientRes.setHeader('Cache-Control', 'no-store');
+        if (upstreamRes.headers['content-length']) {
+          clientRes.setHeader('Content-Length', upstreamRes.headers['content-length']);
+        }
+      };
+
+      upstreamRes.on('data', (chunk) => {
+        resetIdleTimer();
+        bytesReceived += chunk.length;
+        if (bytesReceived > MAX_MP4_BYTES) {
+          fail(appError(422, 'MEDIA_TOO_LARGE'));
           return;
         }
-        const merged = Buffer.concat(initialChunks);
-        initialChunks = [];
-        if (!hasFtypSignature(merged)) {
+
+        if (!headerSent) {
+          initialChunks.push(chunk);
+          initialBytes += chunk.length;
+          if (initialBytes < 8) {
+            return;
+          }
+          const merged = Buffer.concat(initialChunks);
+          initialChunks = [];
+          if (!hasFtypSignature(merged)) {
+            fail(appError(422, 'UNSUPPORTED_MEDIA'));
+            return;
+          }
+          writeMp4Headers();
+          clientRes.write(merged);
+          return;
+        }
+
+        if (!clientRes.write(chunk)) {
+          upstreamRes.pause();
+          if (onDrain) clientRes.removeListener('drain', onDrain);
+          onDrain = () => {
+            onDrain = null;
+            if (!upstreamRes.destroyed) upstreamRes.resume();
+          };
+          clientRes.once('drain', onDrain);
+        }
+      });
+
+      upstreamRes.on('end', () => {
+        if (settled) return;
+        if (!headerSent) {
           fail(appError(422, 'UNSUPPORTED_MEDIA'));
           return;
         }
-        writeMp4Headers();
-        clientRes.write(merged);
-        return;
-      }
+        settled = true;
+        cleanup();
+        clientRes.end();
+        resolve({ bytes: bytesReceived });
+      });
 
-      if (!clientRes.write(chunk)) {
-        upstreamRes.pause();
-        if (onDrain) clientRes.removeListener('drain', onDrain);
-        onDrain = () => {
-          onDrain = null;
-          if (!upstreamRes.destroyed) upstreamRes.resume();
-        };
-        clientRes.once('drain', onDrain);
-      }
+      upstreamRes.on('error', () => fail(appError(502, 'UPSTREAM_UNAVAILABLE')));
+      clientRes.on('error', () => fail(appError(502, 'UPSTREAM_UNAVAILABLE')));
     });
-
-    upstreamRes.on('end', () => {
-      if (settled) return;
-      if (!headerSent) {
-        fail(appError(422, 'UNSUPPORTED_MEDIA'));
-        return;
-      }
-      settled = true;
-      cleanup();
-      clientRes.end();
-      resolve({ bytes: bytesReceived });
-    });
-
-    upstreamRes.on('error', () => fail(appError(502, 'UPSTREAM_UNAVAILABLE')));
-    clientRes.on('error', () => fail(appError(502, 'UPSTREAM_UNAVAILABLE')));
-  });
+  } finally {
+    if (slot) {
+      slot.release();
+    }
+  }
 }
 
 module.exports = {
   AppError,
   ERROR_MESSAGES,
+  MAX_CONCURRENT_MP4_PROXY,
+  MAX_MEDIA_URL_LENGTH,
   MAX_MP4_BYTES,
   MAX_REDIRECTS,
   appError,
