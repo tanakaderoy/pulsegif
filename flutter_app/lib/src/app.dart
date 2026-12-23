@@ -78,13 +78,41 @@ class _PulseHomePageState extends State<PulseHomePage> {
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
+    widget.controller.addListener(_scheduleScrollClamp);
+  }
+
+  @override
+  void didUpdateWidget(covariant PulseHomePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_scheduleScrollClamp);
+      widget.controller.addListener(_scheduleScrollClamp);
+    }
   }
 
   @override
   void dispose() {
+    widget.controller.removeListener(_scheduleScrollClamp);
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _scheduleScrollClamp() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) return;
+      final position = _scrollController.position;
+      if (!position.hasContentDimensions) return;
+      final maxExtent = position.maxScrollExtent < 0
+          ? 0.0
+          : position.maxScrollExtent;
+      final offset = _scrollController.offset;
+      if (offset > maxExtent) {
+        _scrollController.jumpTo(maxExtent);
+      } else if (offset < 0) {
+        _scrollController.jumpTo(0);
+      }
+    });
   }
 
   void _onScroll() {
@@ -187,12 +215,31 @@ class _PulseHomePageState extends State<PulseHomePage> {
     );
   }
 
+  EdgeInsets _clampNonNegative(EdgeInsets insets) {
+    return EdgeInsets.only(
+      left: insets.left < 0 ? 0 : insets.left,
+      top: insets.top < 0 ? 0 : insets.top,
+      right: insets.right < 0 ? 0 : insets.right,
+      bottom: insets.bottom < 0 ? 0 : insets.bottom,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
     final brightness = Theme.of(context).brightness;
     final isDark = brightness == Brightness.dark;
     final ctrl = widget.controller;
+    final mq = MediaQuery.of(context);
+    final safeMq = mq.copyWith(
+      viewInsets: _clampNonNegative(mq.viewInsets),
+      padding: _clampNonNegative(mq.padding),
+    );
+    final isAndroidWeb =
+        kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+    final extraBottomInset = isAndroidWeb
+        ? safeMq.viewInsets.bottom.clamp(0.0, 600.0)
+        : 0.0;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: AppTheme.overlayFor(brightness),
@@ -209,237 +256,254 @@ class _PulseHomePageState extends State<PulseHomePage> {
         },
         child: Focus(
           autofocus: false,
-          child: Scaffold(
-            backgroundColor: c.canvas,
-            body: SafeArea(
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final width = constraints.maxWidth;
-                  final isNarrow = width < AppBreakpoints.compactNarrow;
-                  final isMediumUp = width >= AppBreakpoints.medium;
-                  final horizontalPad = width >= AppBreakpoints.expanded
-                      ? AppSpacing.s32
-                      : (isMediumUp ? AppSpacing.s24 : AppSpacing.s16);
+          child: MediaQuery(
+            data: safeMq,
+            child: Scaffold(
+              backgroundColor: c.canvas,
+              resizeToAvoidBottomInset: !isAndroidWeb,
+              body: SafeArea(
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final width = constraints.maxWidth;
+                    final isNarrow = width < AppBreakpoints.compactNarrow;
+                    final isMediumUp = width >= AppBreakpoints.medium;
+                    final horizontalPad = width >= AppBreakpoints.expanded
+                        ? AppSpacing.s32
+                        : (isMediumUp ? AppSpacing.s24 : AppSpacing.s16);
 
-                  return ListenableBuilder(
-                    listenable: ctrl,
-                    builder: (context, _) {
-                      final tweet = ctrl.resolvedTweet;
-                      final activeItem = ctrl.activeItem;
-                      final gif = ctrl.currentGif;
-                      final hasPreview =
-                          tweet != null && activeItem != null && gif != null;
+                    return ListenableBuilder(
+                      listenable: ctrl,
+                      builder: (context, _) {
+                        final tweet = ctrl.resolvedTweet;
+                        final activeItem = ctrl.activeItem;
+                        final gif = ctrl.currentGif;
+                        final hasPreview =
+                            tweet != null && activeItem != null && gif != null;
 
-                      return Column(
-                        children: [
-                          PulseAppBar(
-                            isScrolled: _isScrolled,
-                            isDark: isDark,
-                            isMobile: !isMediumUp,
-                            showServerSettings:
-                                ctrl.platform.supportsServerSettings,
-                            onToggleTheme: () => ctrl.toggleTheme(brightness),
-                            onOpenSettings: ctrl.platform.supportsServerSettings
-                                ? _openSettings
-                                : null,
-                          ),
-                          Expanded(
-                            child: SingleChildScrollView(
-                              controller: _scrollController,
-                              child: Center(
-                                child: ConstrainedBox(
-                                  constraints: BoxConstraints(
-                                    maxWidth:
-                                        AppSpacing.maxContentWidth +
-                                        (horizontalPad * 2),
-                                  ),
-                                  child: Padding(
-                                    padding: EdgeInsets.fromLTRB(
-                                      horizontalPad,
-                                      isMediumUp
-                                          ? AppSpacing.s48
-                                          : AppSpacing.s32,
-                                      horizontalPad,
-                                      isMediumUp
-                                          ? AppSpacing.s64
-                                          : AppSpacing.s40,
+                        return Column(
+                          children: [
+                            PulseAppBar(
+                              isScrolled: _isScrolled,
+                              isDark: isDark,
+                              isMobile: !isMediumUp,
+                              showServerSettings:
+                                  ctrl.platform.supportsServerSettings,
+                              onToggleTheme: () => ctrl.toggleTheme(brightness),
+                              onOpenSettings:
+                                  ctrl.platform.supportsServerSettings
+                                  ? _openSettings
+                                  : null,
+                            ),
+                            Expanded(
+                              child: SingleChildScrollView(
+                                controller: _scrollController,
+                                child: Center(
+                                  child: ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      maxWidth:
+                                          AppSpacing.maxContentWidth +
+                                          (horizontalPad * 2),
                                     ),
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        // Bare Hero Headline (no pill/badge above h1!)
-                                        Semantics(
-                                          header: true,
-                                          child: Text(
-                                            'Turn X GIFs into real loops.',
-                                            style: AppTypography.hero(
-                                              c,
-                                              isMobile: !isMediumUp,
+                                    child: Padding(
+                                      padding: EdgeInsets.fromLTRB(
+                                        horizontalPad,
+                                        isMediumUp
+                                            ? AppSpacing.s48
+                                            : AppSpacing.s32,
+                                        horizontalPad,
+                                        (isMediumUp
+                                                ? AppSpacing.s64
+                                                : AppSpacing.s40) +
+                                            extraBottomInset,
+                                      ),
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          // Bare Hero Headline (no pill/badge above h1!)
+                                          Semantics(
+                                            header: true,
+                                            child: Text(
+                                              'Turn X GIFs into real loops.',
+                                              style: AppTypography.hero(
+                                                c,
+                                                isMobile: !isMediumUp,
+                                              ),
                                             ),
-                                          ),
-                                        ),
-                                        const SizedBox(height: AppSpacing.s12),
-                                        ConstrainedBox(
-                                          constraints: const BoxConstraints(
-                                            maxWidth: 620,
-                                          ),
-                                          child: Text(
-                                            'Paste an X post link to preview and save a true GIF — free, watermark-free, no account needed.',
-                                            style: AppTypography.bodyLead(
-                                              c,
-                                              isMobile: !isMediumUp,
-                                            ),
-                                          ),
-                                        ),
-                                        const SizedBox(height: AppSpacing.s32),
-                                        if (ctrl.sharedFromX) ...[
-                                          const InlineAlertBanner(
-                                            variant: AlertVariant.info,
-                                            compact: true,
-                                            message: 'Shared from X',
                                           ),
                                           const SizedBox(
                                             height: AppSpacing.s12,
                                           ),
-                                        ],
-                                        UrlInputBar(
-                                          controller: ctrl.textController,
-                                          focusNode: ctrl.inputFocusNode,
-                                          isBusy: ctrl.isInitialBusy,
-                                          isNarrow: isNarrow,
-                                          hasText: ctrl.hasInputText,
-                                          pasteConfirmed: ctrl.pasteConfirmed,
-                                          isMacOs:
-                                              ctrl.platform.isMacOsPlatform,
-                                          inputError: ctrl.inputError,
-                                          pasteHint: ctrl.pasteHint,
-                                          onSubmit: ctrl.submit,
-                                          onPaste: ctrl.pasteFromClipboard,
-                                          onClear: ctrl.clearAll,
-                                          onTryExample: ctrl.tryExamplePost,
-                                        ),
-                                        const SizedBox(height: AppSpacing.s16),
-                                        QualityToggle(
-                                          value: ctrl.quality,
-                                          isNarrow: isNarrow,
-                                          onChanged: ctrl.setQuality,
-                                        ),
-                                        if (ctrl.actionNotice != null) ...[
+                                          ConstrainedBox(
+                                            constraints: const BoxConstraints(
+                                              maxWidth: 620,
+                                            ),
+                                            child: Text(
+                                              'Paste an X post link to preview and save a true GIF — free, watermark-free, no account needed.',
+                                              style: AppTypography.bodyLead(
+                                                c,
+                                                isMobile: !isMediumUp,
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(
+                                            height: AppSpacing.s32,
+                                          ),
+                                          if (ctrl.sharedFromX) ...[
+                                            const InlineAlertBanner(
+                                              variant: AlertVariant.info,
+                                              compact: true,
+                                              message: 'Shared from X',
+                                            ),
+                                            const SizedBox(
+                                              height: AppSpacing.s12,
+                                            ),
+                                          ],
+                                          UrlInputBar(
+                                            controller: ctrl.textController,
+                                            focusNode: ctrl.inputFocusNode,
+                                            isBusy: ctrl.isInitialBusy,
+                                            isNarrow: isNarrow,
+                                            hasText: ctrl.hasInputText,
+                                            pasteConfirmed: ctrl.pasteConfirmed,
+                                            isMacOs:
+                                                ctrl.platform.isMacOsPlatform,
+                                            inputError: ctrl.inputError,
+                                            pasteHint: ctrl.pasteHint,
+                                            onSubmit: ctrl.submit,
+                                            onPaste: ctrl.pasteFromClipboard,
+                                            onClear: ctrl.clearAll,
+                                            onTryExample: ctrl.tryExamplePost,
+                                          ),
                                           const SizedBox(
                                             height: AppSpacing.s16,
                                           ),
-                                          InlineAlertBanner(
-                                            variant: ctrl.actionNoticeIsError
-                                                ? AlertVariant.error
-                                                : AlertVariant.success,
-                                            compact: true,
-                                            message: ctrl.actionNotice!,
-                                            onDismiss: ctrl.dismissActionNotice,
-                                          ),
-                                        ],
-                                        if (ctrl.isInitialBusy ||
-                                            ctrl.stage ==
-                                                ConversionStage.ready) ...[
-                                          const SizedBox(
-                                            height: AppSpacing.s24,
-                                          ),
-                                          StageProgressRail(
-                                            stage: ctrl.stage,
-                                            elapsedSeconds: ctrl.elapsedSeconds,
+                                          QualityToggle(
+                                            value: ctrl.quality,
                                             isNarrow: isNarrow,
+                                            onChanged: ctrl.setQuality,
                                           ),
-                                        ] else if (ctrl.error != null) ...[
-                                          const SizedBox(
-                                            height: AppSpacing.s24,
-                                          ),
-                                          _buildErrorBanner(ctrl),
-                                        ],
-                                        if (hasPreview) ...[
-                                          const SizedBox(
-                                            height: AppSpacing.s24,
-                                          ),
-                                          TweenAnimationBuilder<double>(
-                                            key: ValueKey(tweet.sourceTweetId),
-                                            tween: Tween<double>(
-                                              begin:
+                                          if (ctrl.actionNotice != null) ...[
+                                            const SizedBox(
+                                              height: AppSpacing.s16,
+                                            ),
+                                            InlineAlertBanner(
+                                              variant: ctrl.actionNoticeIsError
+                                                  ? AlertVariant.error
+                                                  : AlertVariant.success,
+                                              compact: true,
+                                              message: ctrl.actionNotice!,
+                                              onDismiss:
+                                                  ctrl.dismissActionNotice,
+                                            ),
+                                          ],
+                                          if (ctrl.isInitialBusy ||
+                                              ctrl.stage ==
+                                                  ConversionStage.ready) ...[
+                                            const SizedBox(
+                                              height: AppSpacing.s24,
+                                            ),
+                                            StageProgressRail(
+                                              stage: ctrl.stage,
+                                              elapsedSeconds:
+                                                  ctrl.elapsedSeconds,
+                                              isNarrow: isNarrow,
+                                            ),
+                                          ] else if (ctrl.error != null) ...[
+                                            const SizedBox(
+                                              height: AppSpacing.s24,
+                                            ),
+                                            _buildErrorBanner(ctrl),
+                                          ],
+                                          if (hasPreview) ...[
+                                            const SizedBox(
+                                              height: AppSpacing.s24,
+                                            ),
+                                            TweenAnimationBuilder<double>(
+                                              key: ValueKey(
+                                                tweet.sourceTweetId,
+                                              ),
+                                              tween: Tween<double>(
+                                                begin:
+                                                    MediaQuery.disableAnimationsOf(
+                                                      context,
+                                                    )
+                                                    ? 1.0
+                                                    : 0.0,
+                                                end: 1.0,
+                                              ),
+                                              duration:
                                                   MediaQuery.disableAnimationsOf(
                                                     context,
                                                   )
-                                                  ? 1.0
-                                                  : 0.0,
-                                              end: 1.0,
-                                            ),
-                                            duration:
-                                                MediaQuery.disableAnimationsOf(
-                                                  context,
-                                                )
-                                                ? Duration.zero
-                                                : AppDurations.reveal,
-                                            curve: AppDurations.standard,
-                                            builder: (context, t, child) {
-                                              return Opacity(
-                                                opacity: t,
-                                                child: Transform.translate(
-                                                  offset: Offset(
-                                                    0,
-                                                    (1.0 - t) * 8.0,
+                                                  ? Duration.zero
+                                                  : AppDurations.reveal,
+                                              curve: AppDurations.standard,
+                                              builder: (context, t, child) {
+                                                return Opacity(
+                                                  opacity: t,
+                                                  child: Transform.translate(
+                                                    offset: Offset(
+                                                      0,
+                                                      (1.0 - t) * 8.0,
+                                                    ),
+                                                    child: child,
                                                   ),
-                                                  child: child,
-                                                ),
-                                              );
-                                            },
-                                            child: ResultPreviewCard(
-                                              tweet: tweet,
-                                              activeItem: activeItem,
-                                              gif: gif,
-                                              isNarrow: isNarrow,
-                                              isUpdatingPreview:
-                                                  ctrl.isUpdatingPreview,
-                                              showNativeShare: ctrl
-                                                  .platform
-                                                  .supportsNativeShare,
-                                              isSavingGif: ctrl.isSavingGif,
-                                              saveConfirmed: ctrl.saveConfirmed,
-                                              saveConfirmedLabel:
-                                                  ctrl.saveConfirmedLabel,
-                                              isSavingMp4: ctrl.isSavingMp4,
-                                              isSharingGif: ctrl.isSharingGif,
-                                              showLargeFileNudge:
-                                                  ctrl.showLargeFileNudge,
-                                              onSelectItem: ctrl.selectItem,
-                                              onSaveGif: ctrl.saveGif,
-                                              onShareGif: ctrl.shareGif,
-                                              onDownloadRawMp4:
-                                                  ctrl.downloadRawMp4,
-                                              onConvertAnother: ctrl.clearAll,
-                                              onUseCompact: () =>
-                                                  ctrl.setQuality(
-                                                    QualityPreset.compact,
-                                                  ),
-                                              onDismissLargeFile:
-                                                  ctrl.dismissLargeFileNudge,
+                                                );
+                                              },
+                                              child: ResultPreviewCard(
+                                                tweet: tweet,
+                                                activeItem: activeItem,
+                                                gif: gif,
+                                                isNarrow: isNarrow,
+                                                isUpdatingPreview:
+                                                    ctrl.isUpdatingPreview,
+                                                showNativeShare: ctrl
+                                                    .platform
+                                                    .supportsNativeShare,
+                                                isSavingGif: ctrl.isSavingGif,
+                                                saveConfirmed:
+                                                    ctrl.saveConfirmed,
+                                                saveConfirmedLabel:
+                                                    ctrl.saveConfirmedLabel,
+                                                isSavingMp4: ctrl.isSavingMp4,
+                                                isSharingGif: ctrl.isSharingGif,
+                                                showLargeFileNudge:
+                                                    ctrl.showLargeFileNudge,
+                                                onSelectItem: ctrl.selectItem,
+                                                onSaveGif: ctrl.saveGif,
+                                                onShareGif: ctrl.shareGif,
+                                                onDownloadRawMp4:
+                                                    ctrl.downloadRawMp4,
+                                                onConvertAnother: ctrl.clearAll,
+                                                onUseCompact: () =>
+                                                    ctrl.setQuality(
+                                                      QualityPreset.compact,
+                                                    ),
+                                                onDismissLargeFile:
+                                                    ctrl.dismissLargeFileNudge,
+                                              ),
                                             ),
+                                          ],
+                                          SizedBox(
+                                            height: isMediumUp
+                                                ? AppSpacing.s64
+                                                : AppSpacing.s48,
                                           ),
+                                          FooterSteps(isMediumUp: isMediumUp),
                                         ],
-                                        SizedBox(
-                                          height: isMediumUp
-                                              ? AppSpacing.s64
-                                              : AppSpacing.s48,
-                                        ),
-                                        FooterSteps(isMediumUp: isMediumUp),
-                                      ],
+                                      ),
                                     ),
                                   ),
                                 ),
                               ),
                             ),
-                          ),
-                        ],
-                      );
-                    },
-                  );
-                },
+                          ],
+                        );
+                      },
+                    );
+                  },
+                ),
               ),
             ),
           ),

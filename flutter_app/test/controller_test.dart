@@ -407,4 +407,88 @@ void main() {
       controller.dispose();
     },
   );
+
+  testWidgets(
+    'Focused IME composing paste + viewInsets collapse on Get GIF unfocuses cleanly without blank-page exceptions',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetViewInsets);
+
+      final resolveCompleter = Completer<http.Response>();
+
+      final controller = PulseController(
+        apiClient: GifServiceClient(initialBaseUrl: 'https://pulsegif.example'),
+        clientFactory: () => _TrackingClient((req) async {
+          if (req.url.path.endsWith('/api/resolve')) {
+            return resolveCompleter.future;
+          }
+          return http.Response.bytes(
+            _tinyGifBytes,
+            200,
+            headers: {
+              'content-type': 'image/gif',
+              'x-gif-bytes': '${_tinyGifBytes.length}',
+              'x-gif-width': '320',
+              'x-gif-height': '240',
+            },
+          );
+        }),
+      );
+
+      await tester.pumpWidget(PulseGifApp(controller: controller));
+      await tester.pump();
+
+      // Focus TextField and simulate Android keyboard / long-press paste with IME composing range + zero-width char
+      await tester.tap(find.byType(TextField));
+      await tester.pump();
+      expect(controller.inputFocusNode.hasFocus, isTrue);
+
+      const pasted =
+          '\u200Bhttps://x.com/creator_x/status/1773005814061511090\uFEFF';
+      controller.textController.value = TextEditingValue(
+        text: pasted,
+        selection: const TextSelection(baseOffset: 10, extentOffset: 24),
+        composing: const TextRange(start: 0, end: pasted.length),
+      );
+      tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+      await tester.pump();
+
+      // Tap Get GIF while TextField is focused and keyboard viewInsets are raised
+      await tester.ensureVisible(find.text('Get GIF'));
+      await tester.pump();
+      await tester.tap(find.text('Get GIF'));
+
+      // Immediately collapse keyboard viewInsets as Android Chrome does on blur
+      tester.view.viewInsets = FakeViewPadding.zero;
+
+      for (final ms in [16, 50, 100, 250]) {
+        await tester.pump(Duration(milliseconds: ms));
+        expect(tester.takeException(), isNull);
+      }
+
+      expect(controller.inputFocusNode.hasFocus, isFalse);
+      expect(controller.textController.value.composing.isCollapsed, isTrue);
+      expect(find.text('Finding post'), findsOneWidget);
+
+      resolveCompleter.complete(
+        http.Response(
+          jsonEncode(_resolveFixture(itemCount: 1)),
+          200,
+          headers: {'content-type': 'application/json'},
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('Save GIF'), findsOneWidget);
+      expect(find.text('@creator_x'), findsOneWidget);
+
+      controller.dispose();
+    },
+  );
 }

@@ -54,6 +54,7 @@ class _UrlInputBarState extends State<UrlInputBar> {
   @override
   void initState() {
     super.initState();
+    widget.focusNode.canRequestFocus = !widget.isBusy;
     widget.focusNode.addListener(_handleFocusChange);
   }
 
@@ -62,8 +63,24 @@ class _UrlInputBarState extends State<UrlInputBar> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.focusNode != widget.focusNode) {
       oldWidget.focusNode.removeListener(_handleFocusChange);
+      oldWidget.focusNode.canRequestFocus = true;
       widget.focusNode.addListener(_handleFocusChange);
     }
+    if (widget.isBusy) {
+      if (widget.focusNode.hasFocus) {
+        widget.focusNode.unfocus();
+      }
+      widget.focusNode.canRequestFocus = false;
+    } else if (!widget.focusNode.canRequestFocus) {
+      widget.focusNode.canRequestFocus = true;
+    }
+  }
+
+  void _handleSubmit() {
+    if (widget.isBusy) return;
+    widget.focusNode.unfocus();
+    FocusManager.instance.primaryFocus?.unfocus();
+    widget.onSubmit();
   }
 
   @override
@@ -237,7 +254,7 @@ class _UrlInputBarState extends State<UrlInputBar> {
         actions: {
           ActivateIntent: CallbackAction<ActivateIntent>(
             onInvoke: (_) {
-              if (!widget.isBusy) widget.onSubmit();
+              _handleSubmit();
               return null;
             },
           ),
@@ -251,7 +268,7 @@ class _UrlInputBarState extends State<UrlInputBar> {
               ? null
               : (_) => setState(() => _ctaPressed = false),
           onTapCancel: () => setState(() => _ctaPressed = false),
-          onTap: widget.isBusy ? null : widget.onSubmit,
+          onTap: widget.isBusy ? null : _handleSubmit,
           child: AnimatedScale(
             scale: _ctaPressed ? 0.985 : 1.0,
             duration: AppDurations.press,
@@ -319,32 +336,34 @@ class _UrlInputBarState extends State<UrlInputBar> {
     final borderW = (widget.inputError != null || _focused) ? 1.5 : 1.0;
 
     final inputField = Expanded(
-      child: TextField(
-        controller: widget.controller,
-        focusNode: widget.focusNode,
-        readOnly: widget.isBusy,
-        autocorrect: false,
-        enableSuggestions: false,
-        keyboardType: TextInputType.url,
-        textInputAction: TextInputAction.go,
-        onSubmitted: (_) {
-          if (!widget.isBusy) widget.onSubmit();
-        },
-        style: AppTypography.body(c, color: c.inkPrimary, fontSize: 15),
-        decoration: InputDecoration(
-          hintText: 'Paste an X or Twitter post link…',
-          hintStyle: AppTypography.body(c, color: c.inkMuted, fontSize: 15),
-          filled: false,
-          border: InputBorder.none,
-          enabledBorder: InputBorder.none,
-          focusedBorder: InputBorder.none,
-          errorBorder: InputBorder.none,
-          focusedErrorBorder: InputBorder.none,
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: 10,
-            vertical: 14,
+      child: IgnorePointer(
+        ignoring: widget.isBusy,
+        child: TextField(
+          controller: widget.controller,
+          focusNode: widget.focusNode,
+          readOnly: false,
+          autocorrect: false,
+          enableSuggestions: false,
+          keyboardType: TextInputType.url,
+          textInputAction: TextInputAction.go,
+          onTapUpOutside: (_) => widget.focusNode.unfocus(),
+          onSubmitted: (_) => _handleSubmit(),
+          style: AppTypography.body(c, color: c.inkPrimary, fontSize: 15),
+          decoration: InputDecoration(
+            hintText: 'Paste an X or Twitter post link…',
+            hintStyle: AppTypography.body(c, color: c.inkMuted, fontSize: 15),
+            filled: false,
+            border: InputBorder.none,
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+            errorBorder: InputBorder.none,
+            focusedErrorBorder: InputBorder.none,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 10,
+              vertical: 14,
+            ),
+            isDense: true,
           ),
-          isDense: true,
         ),
       ),
     );
