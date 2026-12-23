@@ -34,7 +34,8 @@ eslint.config.*
 LICENSE
 *.gif
 upload/
-/x-gif-saver.apk
+*.apk
+public/downloads/
 *.aab
 *.log
 *.md

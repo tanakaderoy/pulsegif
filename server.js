@@ -46,6 +46,8 @@ const PUBLIC_DIR = path.resolve(__dirname, 'public');
 const RATE_WINDOW_MS = 60_000;
 const SUSTAINED_WINDOW_MS = 60 * 60_000;
 const APK_WINDOW_MS = 15 * 60_000;
+const DEFAULT_APK_RELEASE_URL =
+  'https://github.com/tanakaderoy/pulsegif/releases/latest/download/pulsegif.apk';
 const PATH_TRAVERSAL_RE = /(?:^|[/\\])\.\.(?:[/\\]|$)/;
 
 const MIME_TYPES = Object.freeze({
@@ -68,7 +70,6 @@ const MIME_TYPES = Object.freeze({
   '.woff2': 'font/woff2',
   '.txt': 'text/plain; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
-  '.apk': 'application/vnd.android.package-archive',
 });
 
 const NO_CACHE_FILES = new Set([
@@ -115,6 +116,26 @@ function parsePositiveInt(raw, fallback = 1) {
     throw appError(400, 'INVALID_PARAMETER');
   }
   return num;
+}
+
+function normalizeApkReleaseUrl(raw) {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (!parsed.hostname || parsed.username || parsed.password) return null;
+    const authority = trimmed.slice('https://'.length).split(/[/?#]/, 1)[0];
+    if (authority.includes('@')) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 function parseQuality(raw) {
@@ -231,10 +252,10 @@ function createApp({
   convertMaxConcurrentPerIp = 2,
   mp4ProxyGlobalMaxConcurrent = 4,
   mp4ProxyPerIpMaxConcurrent = 2,
-  apkRateLimit = 4,
-  apkGlobalRateLimit = 20,
+  apkRateLimit = 10,
+  apkGlobalRateLimit = 60,
   apkWindowMs = APK_WINDOW_MS,
-  apkMaxConcurrent = 3,
+  apkReleaseUrl = process.env.APK_RELEASE_URL ?? DEFAULT_APK_RELEASE_URL,
   healthRateLimit = 60,
   healthGlobalRateLimit = 300,
   notFoundRateLimit = 120,
@@ -252,6 +273,7 @@ function createApp({
 } = {}) {
   const app = express();
   app.disable('x-powered-by');
+  const resolvedApkReleaseUrl = normalizeApkReleaseUrl(apkReleaseUrl);
 
   const originPolicy = createOriginPolicy({
     allowedOrigins,
@@ -395,12 +417,6 @@ function createApp({
     maxPerIp: mp4ProxyPerIpMaxConcurrent,
     maxGlobal: mp4ProxyGlobalMaxConcurrent,
     maxKeys: rateLimitMaxKeys,
-  });
-
-  const apkGlobalGuard = createConcurrencyGuard({
-    maxPerIp: 0,
-    maxGlobal: apkMaxConcurrent,
-    maxKeys: 4,
   });
 
   const enforceMultiLimit = (limiter, req, res) => {
@@ -762,67 +778,26 @@ function createApp({
     sendError(res, appError(404, 'NOT_FOUND'));
   });
 
-  // Direct HTTPS Android APK download route (cross-site allowed for chat/README links)
-  const handleApkDownload = async (req, res) => {
+  // Redirect Android APK downloads to GitHub Releases so zero APK storage/egress hits Cloud Run
+  const handleApkDownload = (req, res) => {
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     if (!enforceMultiLimit(checkApkLimit, req, res)) {
       return;
     }
 
-    const apkPath = path.resolve(publicDir, 'downloads', 'pulsegif.apk');
-    try {
-      const stat = await fs.promises.stat(apkPath);
-      if (!stat.isFile()) {
-        sendError(res, appError(404, 'NOT_FOUND'));
-        return;
-      }
-
-      if (req.method === 'HEAD') {
-        res.status(200);
-        res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-        res.setHeader('Content-Disposition', 'attachment; filename="pulsegif.apk"');
-        res.setHeader('Content-Length', String(stat.size));
-        res.setHeader('Cache-Control', 'no-cache');
-        res.end();
-        return;
-      }
-
-      const slot = apkGlobalGuard.acquire(null);
-      if (!slot.ok) {
-        sendError(res, appError(503, 'SERVER_BUSY', { retryAfter: slot.retryAfter }));
-        return;
-      }
-
-      try {
-        res.status(200);
-        res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-        res.setHeader('Content-Disposition', 'attachment; filename="pulsegif.apk"');
-        res.setHeader('Content-Length', String(stat.size));
-        res.setHeader('Cache-Control', 'no-cache');
-
-        const stream = fs.createReadStream(apkPath);
-        res.once('finish', slot.release);
-        res.once('close', () => {
-          stream.destroy();
-          slot.release();
-        });
-        stream.on('error', () => {
-          slot.release();
-          if (!res.headersSent) sendError(res, appError(404, 'NOT_FOUND'));
-          else res.destroy();
-        });
-        stream.pipe(res);
-      } catch (err) {
-        slot.release();
-        throw err;
-      }
-    } catch {
-      if (!res.headersSent) {
-        sendError(res, appError(404, 'NOT_FOUND'));
-      } else if (!res.destroyed) {
-        res.destroy();
-      }
+    if (!resolvedApkReleaseUrl) {
+      sendError(res, appError(404, 'NOT_FOUND'));
+      return;
     }
+
+    res.status(302);
+    res.setHeader('Location', resolvedApkReleaseUrl);
+    res.setHeader('Cache-Control', 'no-cache');
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    res.type('text/plain').send(`Found. Redirecting to ${resolvedApkReleaseUrl}`);
   };
   app.get('/download/pulsegif.apk', handleApkDownload);
   app.head('/download/pulsegif.apk', handleApkDownload);
@@ -977,7 +952,6 @@ function createApp({
     originPolicy,
     convertIpGuard,
     mp4ProxyGuard,
-    apkGlobalGuard,
     dispose: () => {
       abuseTracker.stop();
       checkResolveLimit.stop();
@@ -1035,6 +1009,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  DEFAULT_APK_RELEASE_URL,
   createApp,
   createRateLimiter,
   extractClientIp,
