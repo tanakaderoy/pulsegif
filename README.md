@@ -5,7 +5,7 @@
 Paste any public X/Twitter post link to preview and download a **true looping `.gif`** — free, watermark-free, and no account needed.
 
 - **Web App:** [https://pulsegif.cloud.run](https://pulsegif.cloud.run) *(fallback Cloud Run URL: `https://x-gif-saver-1058073287126.us-west2.run.app`)*
-- **Android APK (arm64 sideload):** [https://pulsegif.cloud.run/download/pulsegif.apk](https://pulsegif.cloud.run/download/pulsegif.apk) *(debug-signed for personal sideloading)*
+- **Android APK (arm64 sideload):** [https://github.com/tanakaderoy/pulsegif/releases/latest/download/pulsegif.apk](https://github.com/tanakaderoy/pulsegif/releases/latest/download/pulsegif.apk) *(debug-signed for personal sideloading; `/download/pulsegif.apk` redirects here with `302`)*
 
 > Note: Custom `.cloud.run` domains take ~8–10 seconds to propagate after creation.
 
@@ -16,7 +16,7 @@ Paste any public X/Twitter post link to preview and download a **true looping `.
   - **Original:** long edge capped at 860 px with full palette quality.
   - **Compact:** long edge capped at 400 px (with a 75% floor so small clips still shrink), 128-color palette, and Bayer dithering for noticeably smaller files.
 - **Quote-tweet & multi-media support:** Automatically falls back one level to quoted posts when the outer post has no video/GIF, and lets you switch between multiple clips.
-- **Hardened media proxy & abuse resilience:** Strict URL parsing, SSRF IP/CIDR allow-blocking (IPv4 & IPv6), DNS pinning on every hop, FFmpeg `-protocol_whitelist file`, multi-tier per-IP + global rate limiting (with IPv6 `/64` bucketing and `RateLimit-*` headers), per-IP concurrency caps, APK download throttling, escalating strike-based temporary IP bans, strict Origin/`Sec-Fetch-Site`/CORS/CSRF checks, CSP/HSTS/Permissions-Policy headers, resolve caching with single-flight deduplication, and automatic temp-file cleanup.
+- **Hardened media proxy & abuse resilience:** Strict URL parsing, SSRF IP/CIDR allow-blocking (IPv4 & IPv6), DNS pinning on every hop, FFmpeg `-protocol_whitelist file`, multi-tier per-IP + global rate limiting (with IPv6 `/64` bucketing and `RateLimit-*` headers), per-IP concurrency caps, APK redirect throttling, escalating strike-based temporary IP bans, strict Origin/`Sec-Fetch-Site`/CORS/CSRF checks, CSP/HSTS/Permissions-Policy headers, resolve caching with single-flight deduplication, and automatic temp-file cleanup.
 - **Responsive Flutter client (Web & Android):** Adaptive light/dark **Cobalt Blue** theme (`#0B57D0` light / `#58A6FF` dark), keyboard navigation, accessibility support, and `ACTION_SEND` share-intent support on Android.
 - **Cache-busted static serving:** `server.js` hashes `main.dart.js` once at startup and serves `index.html` and `flutter_bootstrap.js` with `Cache-Control: no-cache` and matching `?v=<hash>` query strings.
 
@@ -24,12 +24,12 @@ Paste any public X/Twitter post link to preview and download a **true looping `.
 
 | Path | Description |
 | --- | --- |
-| `server.js` | Express server, security middleware, API routes, cache-busted static serving, and `/download/pulsegif.apk` route |
+| `server.js` | Express server, security middleware, API routes, cache-busted static serving, and `/download/pulsegif.apk` redirect to GitHub Releases |
 | `src/` | `security.js`, `url-parser.js`, `ssrf.js`, `resolver.js`, and `converter.js` |
 | `test/` | Node.js built-in test runner suite (`server.test.js`), including real `ffmpeg-static` conversion, abuse-resilience, and UI copy-audit tests |
 | `flutter_app/` | Flutter Web & Android client (`lib/`, `test/`, `web/`, `android/`) |
 | `docs/` | Product, design, architecture, security audit, code review, and QA documentation |
-| `.github/` | GitHub Actions CI workflow and pull request template |
+| `.github/` | GitHub Actions CI and Android APK release workflows plus pull request template |
 
 ## Local Development
 
@@ -63,14 +63,20 @@ cd ..
 rm -rf public && cp -r flutter_app/build/web public
 ```
 
-### Build sideloadable Android APK (arm64)
+### Build & Release Android APK (arm64)
+
+APKs are hosted on **GitHub Releases** (not on Cloud Run) so zero APK storage or download bandwidth hits Google Cloud. Pushing a `v*` tag (or manually dispatching `.github/workflows/release-apk.yml`) builds and publishes `pulsegif.apk` and `pulsegif.apk.sha256` automatically:
+
+- Permanent download link: `https://github.com/tanakaderoy/pulsegif/releases/latest/download/pulsegif.apk`
+- `GET`/`HEAD /download/pulsegif.apk` on `server.js` returns a `302` redirect to `APK_RELEASE_URL` (defaults to the link above; set to an empty string to disable the route).
+- CI APKs are debug-signed for personal sideloading with ephemeral runner keys unless a release keystore secret is configured.
+
+To build locally:
 
 ```bash
 cd flutter_app
 flutter build apk --release --split-per-abi --dart-define=API_BASE_URL=https://pulsegif.cloud.run
 ```
-
-To host the APK from `server.js`, copy `flutter_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk` to `public/downloads/pulsegif.apk`.
 
 ## Deploying to Cloud Run (Free Starter Tier)
 
