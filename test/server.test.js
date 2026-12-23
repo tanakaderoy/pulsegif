@@ -175,6 +175,17 @@ test('createPinnedLookup rejects DNS answers containing private IPs', (_, done) 
   });
 });
 
+// Concurrency slots are released on the server's res 'finish'/'close' events, which
+// can fire after the client's fetch()/body read has already resolved. Poll briefly
+// rather than asserting synchronously and racing the server's event handlers.
+async function waitForGuardIdle(guard, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (guard.getStats().globalActive !== 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(guard.getStats().globalActive, 0);
+}
+
 function createMockRequestFn(handlers) {
   let callIndex = 0;
   return (options, onResponse) => {
@@ -1700,8 +1711,11 @@ test('per-IP convert/download concurrency cap (max 2), raw MP4 global cap (max 4
 
     while (releaseConvert.length > 0) releaseConvert.shift()();
     const convResults = await Promise.all([c1, c2, cOther]);
-    for (const r of convResults) assert.equal(r.status, 200);
-    assert.equal(security.convertIpGuard.getStats().globalActive, 0);
+    for (const r of convResults) {
+      assert.equal(r.status, 200);
+      await r.arrayBuffer();
+    }
+    await waitForGuardIdle(security.convertIpGuard);
 
     // 2. Raw MP4 global cap = 4 (2 from IP A + 2 from IP B; 5th from IP C -> 503)
     const mp4Url = encodeURIComponent('https://video.twimg.com/tweet_video/m.mp4');
@@ -1721,8 +1735,11 @@ test('per-IP convert/download concurrency cap (max 2), raw MP4 global cap (max 4
 
     while (releaseMp4.length > 0) releaseMp4.shift()();
     const mp4Results = await Promise.all(mp4Reqs);
-    for (const r of mp4Results) assert.equal(r.status, 200);
-    assert.equal(security.mp4ProxyGuard.getStats().globalActive, 0);
+    for (const r of mp4Results) {
+      assert.equal(r.status, 200);
+      await r.arrayBuffer();
+    }
+    await waitForGuardIdle(security.mp4ProxyGuard);
 
     // 3. APK global concurrency cap = 3 (saturate guard directly to test deterministically without slow TCP)
     const heldSlots = [
@@ -1744,7 +1761,7 @@ test('per-IP convert/download concurrency cap (max 2), raw MP4 global cap (max 4
     });
     assert.equal(apkOk.status, 200);
     await apkOk.arrayBuffer();
-    assert.equal(security.apkGlobalGuard.getStats().globalActive, 0);
+    await waitForGuardIdle(security.apkGlobalGuard);
   } finally {
     security.dispose();
     await new Promise((resolve) => server.close(resolve));
