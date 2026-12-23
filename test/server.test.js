@@ -39,7 +39,7 @@ const {
   isScannerProbe,
   normalizeClientKey,
 } = require('../src/security');
-const { createApp } = require('../server');
+const { DEFAULT_APK_RELEASE_URL, createApp } = require('../server');
 
 const CANONICAL_VECTORS = [
   ['https://x.com/KW7MD8FEWT7lMXx/status/1773005814061511090', '1773005814061511090'],
@@ -815,33 +815,72 @@ test('HTTP routes enforce health, 413 body cap, /api JSON 404, X-Forwarded-For t
     const missingAsset = await fetch(`${base}/missing.js`);
     assert.equal(missingAsset.status, 404);
 
-    // APK route returns JSON 404 when absent
-    const missingApk = await fetch(`${base}/download/pulsegif.apk`);
-    assert.equal(missingApk.status, 404);
-    assert.match(missingApk.headers.get('content-type') || '', /application\/json/);
-    assert.equal((await missingApk.json()).error.code, 'NOT_FOUND');
-
-    // APK route streams attachment headers when present
-    const apkDir = path.join(pubDir, 'downloads');
-    await fs.promises.mkdir(apkDir, { recursive: true });
-    await fs.promises.writeFile(path.join(apkDir, 'pulsegif.apk'), Buffer.from('PK\x03\x04fakeapk'));
-    const apkRes = await fetch(`${base}/download/pulsegif.apk`);
-    assert.equal(apkRes.status, 200);
-    assert.equal(apkRes.headers.get('content-type'), 'application/vnd.android.package-archive');
-    assert.equal(apkRes.headers.get('content-disposition'), 'attachment; filename="pulsegif.apk"');
+    // APK route redirects (302) to GitHub Releases with zero local file streaming
+    const apkRes = await fetch(`${base}/download/pulsegif.apk`, { redirect: 'manual' });
+    assert.equal(apkRes.status, 302);
+    assert.equal(apkRes.headers.get('location'), DEFAULT_APK_RELEASE_URL);
     assert.equal(apkRes.headers.get('cache-control'), 'no-cache');
-    assert.equal((await apkRes.arrayBuffer()).byteLength, 11);
+    assert.equal(apkRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
 
-    const apkHead = await fetch(`${base}/download/pulsegif.apk`, { method: 'HEAD' });
-    assert.equal(apkHead.status, 200);
-    assert.equal(apkHead.headers.get('content-type'), 'application/vnd.android.package-archive');
-    assert.equal(apkHead.headers.get('content-disposition'), 'attachment; filename="pulsegif.apk"');
-    assert.equal(apkHead.headers.get('content-length'), '11');
+    const apkHead = await fetch(`${base}/download/pulsegif.apk`, {
+      method: 'HEAD',
+      redirect: 'manual',
+    });
+    assert.equal(apkHead.status, 302);
+    assert.equal(apkHead.headers.get('location'), DEFAULT_APK_RELEASE_URL);
+    assert.equal(apkHead.headers.get('cache-control'), 'no-cache');
+    assert.equal(apkHead.headers.get('cross-origin-resource-policy'), 'cross-origin');
     assert.equal((await apkHead.arrayBuffer()).byteLength, 0);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await fs.promises.rm(pubDir, { recursive: true, force: true });
     await fs.promises.rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('APK redirect validates HTTPS apkReleaseUrl and returns 404 when disabled or invalid', async () => {
+  const invalidUrls = [
+    '',
+    'http://insecure.example/pulsegif.apk',
+    'https://@example.com/pulsegif.apk',
+    'https://user:pass@example.com/pulsegif.apk',
+    'https://example.com/releases/pulsegif.apk\r\nX-Injected: 1',
+  ];
+
+  for (const apkReleaseUrl of invalidUrls) {
+    const { app, security } = createApp({ apkReleaseUrl });
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/download/pulsegif.apk`, {
+        redirect: 'manual',
+      });
+      assert.equal(res.status, 404);
+      assert.match(res.headers.get('content-type') || '', /application\/json/);
+      assert.equal((await res.json()).error.code, 'NOT_FOUND');
+    } finally {
+      security.dispose();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  const customUrl = 'https://example.com/releases/pulsegif.apk';
+  const { app, security } = createApp({ apkReleaseUrl: customUrl });
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/download/pulsegif.apk`, {
+      redirect: 'manual',
+    });
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get('location'), customUrl);
+    assert.equal(res.headers.get('cache-control'), 'no-cache');
+    assert.equal(res.headers.get('cross-origin-resource-policy'), 'cross-origin');
+  } finally {
+    security.dispose();
+    await new Promise((resolve) => server.close(resolve));
   }
 });
 
@@ -1292,8 +1331,6 @@ test('HTTP hardening enforces multi-tier rate limits, IPv6 /64 bucketing, CORS/C
   const pubDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pulsegif-sec-pub-'));
   await fs.promises.writeFile(path.join(pubDir, 'index.html'), '<!doctype html><h1>PulseGIF</h1>');
   await fs.promises.writeFile(path.join(pubDir, 'asset.js'), 'console.log(1);');
-  await fs.promises.mkdir(path.join(pubDir, 'downloads'), { recursive: true });
-  await fs.promises.writeFile(path.join(pubDir, 'downloads', 'pulsegif.apk'), Buffer.from('PK\x03\x04apk'));
 
   let now = 2_000_000;
   const { app, security } = createApp({
@@ -1433,20 +1470,28 @@ test('HTTP hardening enforces multi-tier rate limits, IPv6 /64 bucketing, CORS/C
     assert.ok(allowedOrigin.headers.get('ratelimit-remaining'));
     assert.ok(allowedOrigin.headers.get('ratelimit-reset'));
 
-    // Cross-site APK download is ALLOWED and emits cross-origin CORP
+    // Cross-site APK redirect is ALLOWED and emits cross-origin CORP
     const crossSiteApk = await fetch(`${base}/download/pulsegif.apk`, {
+      redirect: 'manual',
       headers: { 'sec-fetch-site': 'cross-site', 'x-forwarded-for': '198.51.100.7' },
     });
-    assert.equal(crossSiteApk.status, 200);
+    assert.equal(crossSiteApk.status, 302);
+    assert.equal(crossSiteApk.headers.get('location'), DEFAULT_APK_RELEASE_URL);
     assert.equal(crossSiteApk.headers.get('cross-origin-resource-policy'), 'cross-origin');
     assert.ok(crossSiteApk.headers.get('ratelimit-limit'));
 
     // APK per-IP limit (2)
     assert.equal(
-      (await fetch(`${base}/download/pulsegif.apk`, { headers: { 'x-forwarded-for': '198.51.100.7' } })).status,
-      200,
+      (
+        await fetch(`${base}/download/pulsegif.apk`, {
+          redirect: 'manual',
+          headers: { 'x-forwarded-for': '198.51.100.7' },
+        })
+      ).status,
+      302,
     );
     const apkLimited = await fetch(`${base}/download/pulsegif.apk`, {
+      redirect: 'manual',
       headers: { 'x-forwarded-for': '198.51.100.7' },
     });
     assert.equal(apkLimited.status, 429);
@@ -1608,13 +1653,9 @@ test('HTTP hardening enforces multi-tier rate limits, IPv6 /64 bucketing, CORS/C
   }
 });
 
-test('per-IP convert/download concurrency cap (max 2), raw MP4 global cap (max 4), and APK global cap (max 3)', async () => {
+test('per-IP convert/download concurrency cap (max 2) and raw MP4 global cap (max 4)', async () => {
   const pubDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pulsegif-conc-pub-'));
   const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pulsegif-conc-work-'));
-  await fs.promises.mkdir(path.join(pubDir, 'downloads'), { recursive: true });
-  // Create a chunked APK file slightly larger so streaming stays open until read completes
-  const apkPath = path.join(pubDir, 'downloads', 'pulsegif.apk');
-  await fs.promises.writeFile(apkPath, Buffer.alloc(64 * 1024, 0x41));
 
   const fakeGif = path.join(workDir, 'fake.gif');
   await fs.promises.writeFile(
@@ -1634,9 +1675,6 @@ test('per-IP convert/download concurrency cap (max 2), raw MP4 global cap (max 4
     convertMaxConcurrentPerIp: 2,
     mp4ProxyPerIpMaxConcurrent: 2,
     mp4ProxyGlobalMaxConcurrent: 4,
-    apkRateLimit: 20,
-    apkGlobalRateLimit: 20,
-    apkMaxConcurrent: 3,
     converter: {
       isFfmpegAvailable: async () => true,
       killAllActive: () => {},
@@ -1701,6 +1739,10 @@ test('per-IP convert/download concurrency cap (max 2), raw MP4 global cap (max 4
     while (releaseConvert.length > 0) releaseConvert.shift()();
     const convResults = await Promise.all([c1, c2, cOther]);
     for (const r of convResults) assert.equal(r.status, 200);
+    await Promise.all(convResults.map((r) => r.arrayBuffer()));
+    for (let i = 0; i < 20 && security.convertIpGuard.getStats().globalActive > 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
     assert.equal(security.convertIpGuard.getStats().globalActive, 0);
 
     // 2. Raw MP4 global cap = 4 (2 from IP A + 2 from IP B; 5th from IP C -> 503)
@@ -1722,29 +1764,13 @@ test('per-IP convert/download concurrency cap (max 2), raw MP4 global cap (max 4
     while (releaseMp4.length > 0) releaseMp4.shift()();
     const mp4Results = await Promise.all(mp4Reqs);
     for (const r of mp4Results) assert.equal(r.status, 200);
+    await Promise.all(mp4Results.map((r) => r.arrayBuffer()));
+    for (let i = 0; i < 20 && security.mp4ProxyGuard.getStats().globalActive > 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
     assert.equal(security.mp4ProxyGuard.getStats().globalActive, 0);
 
-    // 3. APK global concurrency cap = 3 (saturate guard directly to test deterministically without slow TCP)
-    const heldSlots = [
-      security.apkGlobalGuard.acquire(null),
-      security.apkGlobalGuard.acquire(null),
-      security.apkGlobalGuard.acquire(null),
-    ];
-    assert.ok(heldSlots.every((s) => s.ok));
-    const apkBusy = await fetch(`${base}/download/pulsegif.apk`, {
-      headers: { 'x-forwarded-for': '198.51.100.30' },
-    });
-    assert.equal(apkBusy.status, 503);
-    assert.equal(apkBusy.headers.get('retry-after'), '5');
-    assert.equal((await apkBusy.json()).error.code, 'SERVER_BUSY');
-
-    for (const s of heldSlots) s.release();
-    const apkOk = await fetch(`${base}/download/pulsegif.apk`, {
-      headers: { 'x-forwarded-for': '198.51.100.30' },
-    });
-    assert.equal(apkOk.status, 200);
-    await apkOk.arrayBuffer();
-    assert.equal(security.apkGlobalGuard.getStats().globalActive, 0);
+    assert.equal(security.apkGlobalGuard, undefined);
   } finally {
     security.dispose();
     await new Promise((resolve) => server.close(resolve));
