@@ -27,6 +27,7 @@ class PulseController extends ChangeNotifier {
   static const int _maxCacheEntries = 6;
   static const int _maxCacheBytes = 40 * 1024 * 1024;
   static const int largeFileWarningBytes = 10 * 1024 * 1024;
+  static final RegExp _zeroWidthRe = RegExp(r'[\u200B-\u200D\uFEFF]');
 
   final GifServiceClient apiClient;
   final PlatformBridge platform;
@@ -345,8 +346,27 @@ class PulseController extends ChangeNotifier {
     await submit(last);
   }
 
+  void _dismissInputBeforeSubmit() {
+    final value = textController.value;
+    if (value.composing.isValid && !value.composing.isCollapsed) {
+      textController.value = TextEditingValue(
+        text: textController.text,
+        selection: TextSelection.collapsed(offset: textController.text.length),
+      );
+    }
+    inputFocusNode.unfocus();
+    FocusManager.instance.primaryFocus?.unfocus();
+    try {
+      SystemChannels.textInput
+          .invokeMethod<void>('TextInput.hide')
+          .catchError((_) {});
+    } catch (_) {}
+  }
+
   Future<void> submit([String? rawOverride, bool fromShare = false]) async {
-    final raw = (rawOverride ?? textController.text).trim();
+    final raw = (rawOverride ?? textController.text)
+        .replaceAll(_zeroWidthRe, '')
+        .trim();
     _lastSubmittedUrl = raw;
     _pasteHint = null;
     _actionNotice = null;
@@ -372,11 +392,13 @@ class PulseController extends ChangeNotifier {
       } else {
         _inputError = "That doesn't look like an X post link.";
         _error = mapCodeToPulseError('INVALID_URL');
+        _dismissInputBeforeSubmit();
       }
       notifyListeners();
       return;
     }
 
+    _dismissInputBeforeSubmit();
     _inputError = null;
     _error = null;
     _tooLongFallbackItem = null;

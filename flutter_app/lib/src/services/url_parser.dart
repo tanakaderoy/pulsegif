@@ -17,6 +17,7 @@ final RegExp _statusPathRe = RegExp(
   caseSensitive: false,
 );
 final RegExp _hasSchemeRe = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://');
+final RegExp _zeroWidthRe = RegExp(r'[\u200B-\u200D\uFEFF]');
 
 const Set<String> _leadingWrappers = {'(', '[', '<', '"', "'"};
 const Set<String> _trailingWrappers = {
@@ -120,7 +121,7 @@ UrlParseResult parseTweetInput(String? input) {
     return const UrlParseResult.error('EMPTY_INPUT');
   }
 
-  final trimmed = input.trim();
+  final trimmed = input.replaceAll(_zeroWidthRe, '').trim();
   if (trimmed.isEmpty) {
     return const UrlParseResult.error('EMPTY_INPUT');
   }

@@ -65,6 +65,19 @@ void main() {
     expect(parseTweetInput('   ').errorCode, 'EMPTY_INPUT');
   });
 
+  test('URL parser strips zero-width Unicode characters from pasted input', () {
+    const dirtyUrl =
+        '\uFEFF\u200Bhttps://x.com/KW7MD8FEWT7lMXx/status/\u200C1773005814061511090\u200D';
+    final result = parseTweetInput(dirtyUrl);
+    expect(result.isOk, isTrue);
+    expect(result.tweetId, '1773005814061511090');
+
+    final dirtyBareId = '\u200B1773005814061511090\uFEFF';
+    final bareResult = parseTweetInput(dirtyBareId);
+    expect(bareResult.isOk, isTrue);
+    expect(bareResult.tweetId, '1773005814061511090');
+  });
+
   test('Server URL validation trims slashes, checks octets, rejects query/fragment, and restricts http to local hosts', () {
     expect(
       normalizeAndValidateServerUrl(' https://example.com/ '),

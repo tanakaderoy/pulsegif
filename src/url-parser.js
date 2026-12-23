@@ -112,7 +112,7 @@ function parseTweetInput(input) {
     return { ok: false, code: 'EMPTY_INPUT' };
   }
 
-  const trimmed = input.trim();
+  const trimmed = input.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
   if (!trimmed) {
     return { ok: false, code: 'EMPTY_INPUT' };
   }

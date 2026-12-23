@@ -14,20 +14,31 @@ const ffmpegStatic = require('ffmpeg-static');
 const { parseTweetInput } = require('../src/url-parser');
 const {
   ERROR_MESSAGES,
+  MAX_MEDIA_URL_LENGTH,
   MAX_MP4_BYTES,
   assertSafeTwimgUrl,
   createPinnedLookup,
   downloadTwimgToFile,
   isPublicIp,
   performSafeMediaRequest,
+  proxyTwimgStream,
 } = require('../src/ssrf');
-const { resolveTweetMedia } = require('../src/resolver');
+const { createResolveCache, resolveTweetMedia } = require('../src/resolver');
 const {
   TMP_PREFIX,
   buildDownloadFilename,
   createConverterPool,
   readGifDimensions,
 } = require('../src/converter');
+const {
+  CONTENT_SECURITY_POLICY,
+  HSTS_HEADER_VALUE,
+  PERMISSIONS_POLICY,
+  createAbuseTracker,
+  extractClientIp,
+  isScannerProbe,
+  normalizeClientKey,
+} = require('../src/security');
 const { createApp } = require('../server');
 
 const CANONICAL_VECTORS = [
@@ -72,6 +83,14 @@ test('URL parser matches all 16 canonical parity vectors and rejects empty @ use
   });
   assert.deepEqual(parseTweetInput('   '), { ok: false, code: 'EMPTY_INPUT' });
   assert.deepEqual(parseTweetInput(''), { ok: false, code: 'EMPTY_INPUT' });
+  assert.deepEqual(
+    parseTweetInput('\u200B\uFEFFhttps://x.com/u/status/1773005814061511090\u200C\u200D'),
+    { ok: true, tweetId: '1773005814061511090' },
+  );
+  assert.deepEqual(parseTweetInput('\u200B1773005814061511090\uFEFF'), {
+    ok: true,
+    tweetId: '1773005814061511090',
+  });
 });
 
 test('SSRF guards validate twimg hosts, reject @ delimiter, and block all private/special IPs', () => {
@@ -953,5 +972,846 @@ test('full copy audit confirms zero banned tech-stack or jargon terms across bac
         );
       }
     }
+  }
+});
+
+test('normalizeClientKey strips ::ffff: prefixes and buckets IPv6 addresses to /64', () => {
+  assert.equal(normalizeClientKey('203.0.113.5'), '203.0.113.5');
+  assert.equal(normalizeClientKey('::ffff:203.0.113.5'), '203.0.113.5');
+  assert.equal(normalizeClientKey('::FFFF:192.0.2.10'), '192.0.2.10');
+  assert.equal(normalizeClientKey('0:0:0:0:0:ffff:192.0.2.10'), '192.0.2.10');
+  assert.equal(normalizeClientKey('::ffff:cb00:7105'), '203.0.113.5');
+
+  const keyA = normalizeClientKey('2606:2800:220:1:248:1893:25c8:1946');
+  const keyB = normalizeClientKey('2606:2800:0220:0001:ffff:aaaa:bbbb:cccc');
+  const keyOtherSubnet = normalizeClientKey('2606:2800:220:2::1');
+  assert.equal(keyA, '2606:2800:220:1::/64');
+  assert.equal(keyB, keyA);
+  assert.notEqual(keyOtherSubnet, keyA);
+  assert.equal(normalizeClientKey('fe80::1%eth0'), 'fe80:0:0:0::/64');
+  assert.equal(normalizeClientKey('not-an-ip'), 'unknown');
+  assert.equal(normalizeClientKey(''), 'unknown');
+
+  // extractClientIp reads X-Forwarded-For from the RIGHT only when trustProxy=true
+  const fakeReq = {
+    headers: { 'x-forwarded-for': '198.51.100.1, 203.0.113.9' },
+    socket: { remoteAddress: '10.0.0.1' },
+  };
+  assert.equal(extractClientIp(fakeReq, { trustProxy: false }), '10.0.0.1');
+  assert.equal(extractClientIp(fakeReq, { trustProxy: true }), '203.0.113.9');
+  assert.equal(
+    extractClientIp(
+      { headers: { 'x-forwarded-for': '203.0.113.9, invalid' }, socket: { remoteAddress: '10.0.0.1' } },
+      { trustProxy: true },
+    ),
+    '203.0.113.9',
+  );
+});
+
+test('mp4Url validation rejects URLs >1024 chars and ASCII control characters', () => {
+  const longPath = 'a'.repeat(MAX_MEDIA_URL_LENGTH);
+  assert.throws(
+    () => assertSafeTwimgUrl(`https://video.twimg.com/${longPath}.mp4`),
+    { code: 'INVALID_MEDIA_URL' },
+  );
+
+  for (const ch of ['\0', '\n', '\r', '\t', '\x1f', '\x7f']) {
+    assert.throws(
+      () => assertSafeTwimgUrl(`https://video.twimg.com/tweet_video/test${ch}.mp4`),
+      { code: 'INVALID_MEDIA_URL' },
+    );
+  }
+});
+
+test('abuse tracker escalates temporary IP bans (60s -> 300s -> 900s) and resets after idle', () => {
+  let now = 1_000_000;
+  const tracker = createAbuseTracker({
+    maxKeys: 5,
+    strikeThreshold: 8,
+    strikeWindowMs: 10 * 60_000,
+    banDurationsMs: [60_000, 300_000, 900_000],
+    banResetMs: 60 * 60_000,
+    nowFn: () => now,
+  });
+
+  try {
+    const ip = '2001:db8:1:2::10';
+    for (let i = 0; i < 7; i += 1) {
+      assert.equal(tracker.recordStrike(ip, 'scanner_probe').banned, false);
+    }
+    // 8th strike from a different host IP in the same /64 triggers 60s ban
+    const ban1 = tracker.recordStrike('2001:db8:1:2::beef', 'scanner_probe');
+    assert.equal(ban1.banned, true);
+    assert.equal(ban1.retryAfter, 60);
+    assert.equal(tracker.checkBan('2001:db8:1:2::9999').banned, true);
+
+    // After 60s expires, 8 more strikes escalate to 300s
+    now += 61_000;
+    assert.equal(tracker.checkBan(ip).banned, false);
+    for (let i = 0; i < 7; i += 1) tracker.recordStrike(ip, 'rate_limited');
+    const ban2 = tracker.recordStrike(ip, 'rate_limited');
+    assert.equal(ban2.banned, true);
+    assert.equal(ban2.retryAfter, 300);
+
+    // After 300s expires, 8 more strikes escalate to 900s
+    now += 301_000;
+    for (let i = 0; i < 7; i += 1) tracker.recordStrike(ip, 'ssrf_probe');
+    const ban3 = tracker.recordStrike(ip, 'ssrf_probe');
+    assert.equal(ban3.banned, true);
+    assert.equal(ban3.retryAfter, 900);
+
+    // After 900s expires, escalation stays capped at 900s
+    now += 901_000;
+    for (let i = 0; i < 7; i += 1) tracker.recordStrike(ip, 'ssrf_probe');
+    const ban4 = tracker.recordStrike(ip, 'ssrf_probe');
+    assert.equal(ban4.banned, true);
+    assert.equal(ban4.retryAfter, 900);
+
+    // After clean idle > 1 hour, escalation resets back to 60s
+    now += 61 * 60_000;
+    for (let i = 0; i < 7; i += 1) tracker.recordStrike(ip, 'scanner_probe');
+    const banReset = tracker.recordStrike(ip, 'scanner_probe');
+    assert.equal(banReset.banned, true);
+    assert.equal(banReset.retryAfter, 60);
+
+    // Bounded LRU eviction holds at maxKeys
+    for (let i = 0; i < 12; i += 1) {
+      tracker.recordStrike(`198.51.100.${i}`, 'scanner_probe');
+    }
+    assert.equal(tracker.size(), 5);
+  } finally {
+    tracker.stop();
+  }
+});
+
+test('scanner probe matcher catches common exploit paths without false positives', () => {
+  for (const p of [
+    '/.env',
+    '/.env.local',
+    '/wp-login.php',
+    '/wp-admin',
+    '/wp-admin/install.php',
+    '/phpmyadmin/',
+    '/xmlrpc.php',
+    '/.git/config',
+    '/cgi-bin/test.sh',
+    '/actuator/health',
+  ]) {
+    assert.equal(isScannerProbe(p), true, `Expected scanner match: ${p}`);
+  }
+  for (const p of ['/', '/main.dart.js', '/environment-info', '/api/health', '/download/pulsegif.apk']) {
+    assert.equal(isScannerProbe(p), false, `Unexpected scanner match: ${p}`);
+  }
+});
+
+test('resolve cache caches successes (5m TTL), negative-caches 404s (60s TTL), clones payloads, and deduplicates in-flight calls', async () => {
+  let now = 5_000_000;
+  const cache = createResolveCache({
+    maxEntries: 2,
+    successTtlMs: 5 * 60_000,
+    notFoundTtlMs: 60_000,
+    nowFn: () => now,
+  });
+
+  try {
+    let fetchCalls = 0;
+    const makeOkFetch = () => async () => {
+      fetchCalls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({
+          tweet: {
+            id: '1773005814061511090',
+            text: 'Cached clip',
+            author: { name: 'Author', screen_name: 'author', avatar_url: 'https://pbs.twimg.com/a.jpg' },
+            media: {
+              all: [
+                {
+                  type: 'gif',
+                  duration: 2,
+                  width: 320,
+                  height: 240,
+                  thumbnail_url: 'https://pbs.twimg.com/t.jpg',
+                  url: 'https://video.twimg.com/tweet_video/ok.mp4',
+                },
+              ],
+            },
+          },
+        }),
+      };
+    };
+
+    // Single-flight coalescing across 4 concurrent requests
+    const results = await Promise.all([
+      resolveTweetMedia('1773005814061511090', { fetchFn: makeOkFetch(), cache }),
+      resolveTweetMedia('1773005814061511090', { fetchFn: makeOkFetch(), cache }),
+      resolveTweetMedia('1773005814061511090', { fetchFn: makeOkFetch(), cache }),
+      resolveTweetMedia('1773005814061511090', { fetchFn: makeOkFetch(), cache }),
+    ]);
+    assert.equal(fetchCalls, 1);
+    assert.equal(cache.inFlightSize(), 0);
+
+    // Mutating returned object does not poison cache
+    results[0].author.handle = 'poisoned';
+    const cachedAgain = await resolveTweetMedia('1773005814061511090', {
+      fetchFn: makeOkFetch(),
+      cache,
+    });
+    assert.equal(fetchCalls, 1);
+    assert.equal(cachedAgain.author.handle, 'author');
+
+    // After 5m TTL expires, re-fetches
+    now += 5 * 60_000 + 1;
+    await resolveTweetMedia('1773005814061511090', { fetchFn: makeOkFetch(), cache });
+    assert.equal(fetchCalls, 2);
+
+    // 404 negative cache lasts 60s (1 uncached miss calls fxtwitter + vxtwitter = 2 fetches)
+    let notFoundCalls = 0;
+    const fetch404 = async () => {
+      notFoundCalls += 1;
+      return { ok: false, status: 404, headers: new Headers() };
+    };
+    await assert.rejects(
+      resolveTweetMedia('1000000000000000404', { fetchFn: fetch404, cache }),
+      { status: 404, code: 'POST_NOT_FOUND' },
+    );
+    assert.equal(notFoundCalls, 2);
+    await assert.rejects(
+      resolveTweetMedia('1000000000000000404', { fetchFn: fetch404, cache }),
+      { status: 404, code: 'POST_NOT_FOUND' },
+    );
+    assert.equal(notFoundCalls, 2);
+    assert.equal(cache.inFlightSize(), 0);
+
+    now += 60_001;
+    await assert.rejects(
+      resolveTweetMedia('1000000000000000404', { fetchFn: fetch404, cache }),
+      { status: 404, code: 'POST_NOT_FOUND' },
+    );
+    assert.equal(notFoundCalls, 4);
+
+    // Transient 502 is NOT negatively cached (2 fetches per call)
+    let errCalls = 0;
+    const fetch502 = async () => {
+      errCalls += 1;
+      return { ok: false, status: 502, headers: new Headers() };
+    };
+    await assert.rejects(
+      resolveTweetMedia('1000000000000000502', { fetchFn: fetch502, cache }),
+      { status: 502, code: 'UPSTREAM_UNAVAILABLE' },
+    );
+    await assert.rejects(
+      resolveTweetMedia('1000000000000000502', { fetchFn: fetch502, cache }),
+      { status: 502, code: 'UPSTREAM_UNAVAILABLE' },
+    );
+    assert.equal(errCalls, 4);
+
+    // LRU cap maxEntries = 2
+    cache.setSuccess('1000000000000000010', { id: 1 });
+    cache.setSuccess('1000000000000000011', { id: 2 });
+    cache.setSuccess('1000000000000000012', { id: 3 });
+    assert.equal(cache.size(), 2);
+    assert.equal(cache.get('1000000000000000010'), null);
+  } finally {
+    cache.stop();
+  }
+});
+
+test('proxyTwimgStream enforces global concurrency cap of 4 and releases cleanly', async () => {
+  const publicDns = (_h, _o, cb) => cb(null, [{ address: '151.101.1.69', family: 4 }]);
+  const releases = [];
+  const requestFn = (_options, onResponse) => {
+    const req = new EventEmitter();
+    req.destroyed = false;
+    req.setTimeout = () => req;
+    req.destroy = () => {
+      req.destroyed = true;
+    };
+    req.end = () => {
+      setImmediate(() => {
+        const res = new PassThrough();
+        res.statusCode = 200;
+        res.headers = { 'content-type': 'video/mp4' };
+        onResponse(res);
+        res.write(Buffer.from('0000ftyp'));
+        releases.push(() => res.end());
+      });
+    };
+    return req;
+  };
+
+  const makeMockClientRes = () => {
+    const client = new PassThrough();
+    client.headersSent = false;
+    client.status = () => client;
+    client.setHeader = () => {};
+    return client;
+  };
+
+  const active = [];
+  for (let i = 0; i < 4; i += 1) {
+    active.push(
+      proxyTwimgStream(`https://video.twimg.com/${i}.mp4`, makeMockClientRes(), {
+        filename: `clip-${i}.mp4`,
+        dnsLookup: publicDns,
+        requestFn,
+      }),
+    );
+  }
+
+  // 5th concurrent stream hits global cap -> 503 SERVER_BUSY with Retry-After: 5
+  await assert.rejects(
+    proxyTwimgStream('https://video.twimg.com/overflow.mp4', makeMockClientRes(), {
+      filename: 'overflow.mp4',
+      dnsLookup: publicDns,
+      requestFn,
+    }),
+    (err) => err.status === 503 && err.code === 'SERVER_BUSY' && err.retryAfter === 5,
+  );
+
+  // Wait briefly until all 4 streams have queued their end callbacks, then release
+  await new Promise((r) => setTimeout(r, 20));
+  for (const endStream of releases) endStream();
+  await Promise.all(active);
+
+  // Slot is released cleanly after completion
+  const followUp = proxyTwimgStream('https://video.twimg.com/after.mp4', makeMockClientRes(), {
+    filename: 'after.mp4',
+    dnsLookup: publicDns,
+    requestFn,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  releases[releases.length - 1]();
+  await followUp;
+});
+
+test('HTTP hardening enforces multi-tier rate limits, IPv6 /64 bucketing, CORS/CSRF, 415/405/414, security headers, and scanner bans', async () => {
+  const pubDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pulsegif-sec-pub-'));
+  await fs.promises.writeFile(path.join(pubDir, 'index.html'), '<!doctype html><h1>PulseGIF</h1>');
+  await fs.promises.writeFile(path.join(pubDir, 'asset.js'), 'console.log(1);');
+  await fs.promises.mkdir(path.join(pubDir, 'downloads'), { recursive: true });
+  await fs.promises.writeFile(path.join(pubDir, 'downloads', 'pulsegif.apk'), Buffer.from('PK\x03\x04apk'));
+
+  let now = 2_000_000;
+  const { app, security } = createApp({
+    publicDir: pubDir,
+    trustProxy: true,
+    allowLocalhostOrigins: false,
+    resolveRateLimit: 2,
+    resolveSustainedRateLimit: 3,
+    resolveGlobalRateLimit: 4,
+    healthRateLimit: 2,
+    healthGlobalRateLimit: 3,
+    notFoundRateLimit: 2,
+    apkRateLimit: 2,
+    apkGlobalRateLimit: 3,
+    resolveFn: async (tweetId) => ({ tweetId, items: [] }),
+    converter: {
+      isFfmpegAvailable: async () => true,
+      killAllActive: () => {},
+      convertRemoteMp4ToGif: async () => {
+        throw new Error('unused');
+      },
+    },
+    nowFn: () => now,
+  });
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Security headers (CSP on static, HSTS when trustProxy=true, CORP, Permissions-Policy)
+    const home = await fetch(`${base}/`, { headers: { 'x-forwarded-for': '198.51.100.1' } });
+    assert.equal(home.status, 200);
+    assert.equal(home.headers.get('content-security-policy'), CONTENT_SECURITY_POLICY);
+    assert.equal(home.headers.get('permissions-policy'), PERMISSIONS_POLICY);
+    assert.equal(home.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.equal(home.headers.get('strict-transport-security'), HSTS_HEADER_VALUE);
+    assert.equal(home.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(home.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(home.headers.get('x-frame-options'), 'DENY');
+
+    // Existing static asset works repeatedly without hitting 404 flood guard
+    for (let i = 0; i < 4; i += 1) {
+      const asset = await fetch(`${base}/asset.js`, { headers: { 'x-forwarded-for': '198.51.100.2' } });
+      assert.equal(asset.status, 200);
+    }
+
+    // 2. HTTP method allowlist (405 + Allow header)
+    const putRes = await fetch(`${base}/api/health`, {
+      method: 'PUT',
+      headers: { 'x-forwarded-for': '198.51.100.3' },
+    });
+    assert.equal(putRes.status, 405);
+    assert.equal(putRes.headers.get('allow'), 'GET, HEAD, POST, OPTIONS');
+    assert.equal((await putRes.json()).error.code, 'METHOD_NOT_ALLOWED');
+
+    // 3. Early URL length cap (>2048 -> 414 URI_TOO_LONG)
+    const longRes = await fetch(`${base}/api/health?x=${'a'.repeat(2100)}`, {
+      headers: { 'x-forwarded-for': '198.51.100.4' },
+    });
+    assert.equal(longRes.status, 414);
+    assert.equal((await longRes.json()).error.code, 'URI_TOO_LONG');
+
+    // 4. Origin & Sec-Fetch-Site protection on /api/*
+    const evilOrigin = await fetch(`${base}/api/resolve`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: 'https://evil.example',
+        'x-forwarded-for': '198.51.100.5',
+      },
+      body: JSON.stringify({ input: '1773005814061511090' }),
+    });
+    assert.equal(evilOrigin.status, 403);
+    assert.equal((await evilOrigin.json()).error.code, 'FORBIDDEN');
+
+    const nullOrigin = await fetch(`${base}/api/resolve`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: 'null',
+        'x-forwarded-for': '198.51.100.5',
+      },
+      body: JSON.stringify({ input: '1773005814061511090' }),
+    });
+    assert.equal(nullOrigin.status, 403);
+
+    const blockedLocalhost = await fetch(`${base}/api/health`, {
+      headers: { origin: 'http://localhost:5173', 'x-forwarded-for': '198.51.100.5' },
+    });
+    assert.equal(blockedLocalhost.status, 403);
+
+    const crossSiteApi = await fetch(`${base}/api/health`, {
+      headers: { 'sec-fetch-site': 'cross-site', 'x-forwarded-for': '198.51.100.5' },
+    });
+    assert.equal(crossSiteApi.status, 403);
+
+    const allowlistedCrossSite = await fetch(`${base}/api/health`, {
+      headers: {
+        origin: 'https://pulsegif.cloud.run',
+        'sec-fetch-site': 'cross-site',
+        'x-forwarded-for': '198.51.100.6',
+      },
+    });
+    assert.equal(allowlistedCrossSite.status, 200);
+    assert.equal(
+      allowlistedCrossSite.headers.get('access-control-allow-origin'),
+      'https://pulsegif.cloud.run',
+    );
+
+    const evilPreflight = await fetch(`${base}/api/resolve`, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'https://evil.example',
+        'access-control-request-method': 'POST',
+        'x-forwarded-for': '198.51.100.5',
+      },
+    });
+    assert.equal(evilPreflight.status, 403);
+
+    const allowedOrigin = await fetch(`${base}/api/resolve`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: 'https://pulsegif.cloud.run',
+        'sec-fetch-site': 'same-origin',
+        'x-forwarded-for': '198.51.100.6',
+      },
+      body: JSON.stringify({ input: '1773005814061511090' }),
+    });
+    assert.equal(allowedOrigin.status, 200);
+    assert.equal(allowedOrigin.headers.get('access-control-allow-origin'), 'https://pulsegif.cloud.run');
+    assert.notEqual(allowedOrigin.headers.get('access-control-allow-origin'), '*');
+    assert.match(allowedOrigin.headers.get('vary') || '', /Origin/i);
+    assert.ok(allowedOrigin.headers.get('ratelimit-limit'));
+    assert.ok(allowedOrigin.headers.get('ratelimit-remaining'));
+    assert.ok(allowedOrigin.headers.get('ratelimit-reset'));
+
+    // Cross-site APK download is ALLOWED and emits cross-origin CORP
+    const crossSiteApk = await fetch(`${base}/download/pulsegif.apk`, {
+      headers: { 'sec-fetch-site': 'cross-site', 'x-forwarded-for': '198.51.100.7' },
+    });
+    assert.equal(crossSiteApk.status, 200);
+    assert.equal(crossSiteApk.headers.get('cross-origin-resource-policy'), 'cross-origin');
+    assert.ok(crossSiteApk.headers.get('ratelimit-limit'));
+
+    // APK per-IP limit (2)
+    assert.equal(
+      (await fetch(`${base}/download/pulsegif.apk`, { headers: { 'x-forwarded-for': '198.51.100.7' } })).status,
+      200,
+    );
+    const apkLimited = await fetch(`${base}/download/pulsegif.apk`, {
+      headers: { 'x-forwarded-for': '198.51.100.7' },
+    });
+    assert.equal(apkLimited.status, 429);
+    assert.ok(apkLimited.headers.get('retry-after'));
+
+    // 5. Non-JSON POST rejected with 415 UNSUPPORTED_MEDIA_TYPE
+    const formPost = await fetch(`${base}/api/resolve`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'x-forwarded-for': '198.51.100.8',
+      },
+      body: 'input=1773005814061511090',
+    });
+    assert.equal(formPost.status, 415);
+    assert.equal((await formPost.json()).error.code, 'UNSUPPORTED_MEDIA_TYPE');
+
+    const textConvert = await fetch(`${base}/api/convert`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain', 'x-forwarded-for': '198.51.100.8' },
+      body: '{}',
+    });
+    assert.equal(textConvert.status, 415);
+
+    // 6. Control-char & oversize mp4Url rejected via HTTP
+    const longMp4 = await fetch(`${base}/api/convert`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.9' },
+      body: JSON.stringify({ mp4Url: `https://video.twimg.com/${'a'.repeat(1030)}.mp4` }),
+    });
+    assert.equal(longMp4.status, 400);
+    assert.equal((await longMp4.json()).error.code, 'INVALID_MEDIA_URL');
+
+    // 7. IPv6 /64 bucketing + sustained limit + global circuit breaker (atomic)
+    const v6a = '2001:db8:abcd:0001::1';
+    const v6b = '2001:db8:abcd:0001:ffff:1111:2222:3333';
+    const v6Other = '2001:db8:abcd:0002::1';
+    assert.equal(
+      (await fetch(`${base}/api/resolve`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forwarded-for': v6a },
+        body: JSON.stringify({ input: '1773005814061511090' }),
+      })).status,
+      200,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/resolve`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forwarded-for': v6b },
+        body: JSON.stringify({ input: '1773005814061511090' }),
+      })).status,
+      200,
+    );
+    // 3rd from same /64 hits burst limit (2)
+    assert.equal(
+      (await fetch(`${base}/api/resolve`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forwarded-for': v6b },
+        body: JSON.stringify({ input: '1773005814061511090' }),
+      })).status,
+      429,
+    );
+    // Distinct /64 succeeds (uses 4th global slot: allowedOrigin #1 + v6a #2 + v6b #3 + v6Other #4)
+    assert.equal(
+      (await fetch(`${base}/api/resolve`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forwarded-for': v6Other },
+        body: JSON.stringify({ input: '1773005814061511090' }),
+      })).status,
+      200,
+    );
+    // 5th global request hits global limit without burning fresh IP's burst bucket
+    const globalDenied = await fetch(`${base}/api/resolve`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '203.0.113.200' },
+      body: JSON.stringify({ input: '1773005814061511090' }),
+    });
+    assert.equal(globalDenied.status, 429);
+    // Advance burst window by 61s: fresh IP still has full quota, v6a hits sustained limit (3) after 1 more
+    now += 61_000;
+    assert.equal(
+      (await fetch(`${base}/api/resolve`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forwarded-for': '203.0.113.200' },
+        body: JSON.stringify({ input: '1773005814061511090' }),
+      })).status,
+      200,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/resolve`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forwarded-for': v6a },
+        body: JSON.stringify({ input: '1773005814061511090' }),
+      })).status,
+      200,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/resolve`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-forwarded-for': v6a },
+        body: JSON.stringify({ input: '1773005814061511090' }),
+      })).status,
+      429,
+    );
+
+    // 8. Health rate limit & 404 flood guard
+    assert.equal(
+      (await fetch(`${base}/api/health`, { headers: { 'x-forwarded-for': '198.51.100.50' } })).status,
+      200,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/health`, { headers: { 'x-forwarded-for': '198.51.100.50' } })).status,
+      200,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/health`, { headers: { 'x-forwarded-for': '198.51.100.50' } })).status,
+      429,
+    );
+
+    assert.equal(
+      (await fetch(`${base}/missing-1.js`, { headers: { 'x-forwarded-for': '198.51.100.60' } })).status,
+      404,
+    );
+    assert.equal(
+      (await fetch(`${base}/missing-2.js`, { headers: { 'x-forwarded-for': '198.51.100.60' } })).status,
+      404,
+    );
+    assert.equal(
+      (await fetch(`${base}/missing-3.js`, { headers: { 'x-forwarded-for': '198.51.100.60' } })).status,
+      429,
+    );
+
+    // 9. Vulnerability scanner probes trigger 8-strike temporary 60s IP ban
+    const scannerIp = '198.51.100.99';
+    const probes = [
+      '/.env',
+      '/wp-login.php',
+      '/wp-admin',
+      '/phpmyadmin',
+      '/xmlrpc.php',
+      '/.git/config',
+      '/cgi-bin/env.cgi',
+      '/actuator/health',
+    ];
+    for (const probe of probes) {
+      const pRes = await fetch(`${base}${probe}`, { headers: { 'x-forwarded-for': scannerIp } });
+      assert.equal(pRes.status, 404, `Expected 404 for scanner probe ${probe}`);
+    }
+    const bannedRes = await fetch(`${base}/api/health`, {
+      headers: { 'x-forwarded-for': scannerIp },
+    });
+    assert.equal(bannedRes.status, 429);
+    assert.equal(bannedRes.headers.get('retry-after'), '60');
+    assert.equal((await bannedRes.json()).error.code, 'RATE_LIMITED');
+  } finally {
+    security.dispose();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.promises.rm(pubDir, { recursive: true, force: true });
+  }
+});
+
+test('per-IP convert/download concurrency cap (max 2), raw MP4 global cap (max 4), and APK global cap (max 3)', async () => {
+  const pubDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pulsegif-conc-pub-'));
+  const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pulsegif-conc-work-'));
+  await fs.promises.mkdir(path.join(pubDir, 'downloads'), { recursive: true });
+  // Create a chunked APK file slightly larger so streaming stays open until read completes
+  const apkPath = path.join(pubDir, 'downloads', 'pulsegif.apk');
+  await fs.promises.writeFile(apkPath, Buffer.alloc(64 * 1024, 0x41));
+
+  const fakeGif = path.join(workDir, 'fake.gif');
+  await fs.promises.writeFile(
+    fakeGif,
+    Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x20, 0x00, 0x10, 0x00, 0x00, 0x3b]),
+  );
+
+  const releaseConvert = [];
+  const releaseMp4 = [];
+
+  const { app, security } = createApp({
+    publicDir: pubDir,
+    trustProxy: true,
+    convertRateLimit: 50,
+    convertSustainedRateLimit: 50,
+    convertGlobalRateLimit: 50,
+    convertMaxConcurrentPerIp: 2,
+    mp4ProxyPerIpMaxConcurrent: 2,
+    mp4ProxyGlobalMaxConcurrent: 4,
+    apkRateLimit: 20,
+    apkGlobalRateLimit: 20,
+    apkMaxConcurrent: 3,
+    converter: {
+      isFfmpegAvailable: async () => true,
+      killAllActive: () => {},
+      convertRemoteMp4ToGif: () =>
+        new Promise((resolve) => {
+          releaseConvert.push(() =>
+            resolve({
+              outPath: fakeGif,
+              bytes: 12,
+              width: 32,
+              height: 16,
+              cleanup: async () => {},
+            }),
+          );
+        }),
+    },
+    proxyMp4Fn: (_url, res, { filename }) =>
+      new Promise((resolve) => {
+        res.setHeader('Content-Type', 'video/mp4');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        releaseMp4.push(() => {
+          res.end(Buffer.from('0000ftyp'));
+          resolve({ bytes: 8 });
+        });
+      }),
+  });
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Per-IP concurrent convert/download limit = 2
+    const c1 = fetch(`${base}/api/convert`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.10' },
+      body: JSON.stringify({ mp4Url: 'https://video.twimg.com/tweet_video/1.mp4' }),
+    });
+    const c2 = fetch(`${base}/api/download?format=gif&url=${encodeURIComponent('https://video.twimg.com/tweet_video/2.mp4')}`, {
+      headers: { 'x-forwarded-for': '198.51.100.10' },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    const c3 = await fetch(`${base}/api/convert`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.10' },
+      body: JSON.stringify({ mp4Url: 'https://video.twimg.com/tweet_video/3.mp4' }),
+    });
+    assert.equal(c3.status, 503);
+    assert.equal(c3.headers.get('retry-after'), '5');
+    assert.equal((await c3.json()).error.code, 'SERVER_BUSY');
+
+    // Different IP still succeeds
+    const cOther = fetch(`${base}/api/convert`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.11' },
+      body: JSON.stringify({ mp4Url: 'https://video.twimg.com/tweet_video/4.mp4' }),
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    while (releaseConvert.length > 0) releaseConvert.shift()();
+    const convResults = await Promise.all([c1, c2, cOther]);
+    for (const r of convResults) assert.equal(r.status, 200);
+    assert.equal(security.convertIpGuard.getStats().globalActive, 0);
+
+    // 2. Raw MP4 global cap = 4 (2 from IP A + 2 from IP B; 5th from IP C -> 503)
+    const mp4Url = encodeURIComponent('https://video.twimg.com/tweet_video/m.mp4');
+    const mp4Reqs = [
+      fetch(`${base}/api/download?format=mp4&url=${mp4Url}`, { headers: { 'x-forwarded-for': '198.51.100.21' } }),
+      fetch(`${base}/api/download?format=mp4&url=${mp4Url}`, { headers: { 'x-forwarded-for': '198.51.100.21' } }),
+      fetch(`${base}/api/download?format=mp4&url=${mp4Url}`, { headers: { 'x-forwarded-for': '198.51.100.22' } }),
+      fetch(`${base}/api/download?format=mp4&url=${mp4Url}`, { headers: { 'x-forwarded-for': '198.51.100.22' } }),
+    ];
+    await new Promise((r) => setTimeout(r, 25));
+
+    const mp4Overflow = await fetch(`${base}/api/download?format=mp4&url=${mp4Url}`, {
+      headers: { 'x-forwarded-for': '198.51.100.23' },
+    });
+    assert.equal(mp4Overflow.status, 503);
+    assert.equal(mp4Overflow.headers.get('retry-after'), '5');
+
+    while (releaseMp4.length > 0) releaseMp4.shift()();
+    const mp4Results = await Promise.all(mp4Reqs);
+    for (const r of mp4Results) assert.equal(r.status, 200);
+    assert.equal(security.mp4ProxyGuard.getStats().globalActive, 0);
+
+    // 3. APK global concurrency cap = 3 (saturate guard directly to test deterministically without slow TCP)
+    const heldSlots = [
+      security.apkGlobalGuard.acquire(null),
+      security.apkGlobalGuard.acquire(null),
+      security.apkGlobalGuard.acquire(null),
+    ];
+    assert.ok(heldSlots.every((s) => s.ok));
+    const apkBusy = await fetch(`${base}/download/pulsegif.apk`, {
+      headers: { 'x-forwarded-for': '198.51.100.30' },
+    });
+    assert.equal(apkBusy.status, 503);
+    assert.equal(apkBusy.headers.get('retry-after'), '5');
+    assert.equal((await apkBusy.json()).error.code, 'SERVER_BUSY');
+
+    for (const s of heldSlots) s.release();
+    const apkOk = await fetch(`${base}/download/pulsegif.apk`, {
+      headers: { 'x-forwarded-for': '198.51.100.30' },
+    });
+    assert.equal(apkOk.status, 200);
+    await apkOk.arrayBuffer();
+    assert.equal(security.apkGlobalGuard.getStats().globalActive, 0);
+  } finally {
+    security.dispose();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.promises.rm(pubDir, { recursive: true, force: true });
+    await fs.promises.rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('dev-mode omits HSTS, allows localhost origin, supports allowedOrigins override, and blocks traversal/null-byte/malformed paths with strikes', async () => {
+  const pubDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pulsegif-edge-pub-'));
+  await fs.promises.writeFile(path.join(pubDir, 'index.html'), '<h1>Edge</h1>');
+
+  const { app, security } = createApp({
+    publicDir: pubDir,
+    trustProxy: false,
+    allowLocalhostOrigins: true,
+    allowedOrigins: ['https://custom.pulsegif.example'],
+    converter: {
+      isFfmpegAvailable: async () => true,
+      killAllActive: () => {},
+      convertRemoteMp4ToGif: async () => {
+        throw new Error('unused');
+      },
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const rawGet = (rawPath) =>
+    new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, path: rawPath, method: 'GET' }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+  try {
+    const devHealth = await fetch(`http://127.0.0.1:${port}/api/health`, {
+      headers: { origin: 'http://localhost:5173' },
+    });
+    assert.equal(devHealth.status, 200);
+    assert.equal(devHealth.headers.get('strict-transport-security'), null);
+    assert.equal(devHealth.headers.get('access-control-allow-origin'), 'http://localhost:5173');
+
+    const customOk = await fetch(`http://127.0.0.1:${port}/api/health`, {
+      headers: { origin: 'https://custom.pulsegif.example' },
+    });
+    assert.equal(customOk.status, 200);
+    assert.equal(customOk.headers.get('access-control-allow-origin'), 'https://custom.pulsegif.example');
+
+    const traversal = await rawGet('/..%2f..%2fetc/passwd');
+    assert.equal(traversal.statusCode, 403);
+
+    const nullByte = await rawGet('/index%00.html');
+    assert.equal(nullByte.statusCode, 400);
+
+    const badPct = await rawGet('/%E0%A4%A');
+    assert.equal(badPct.statusCode, 400);
+
+    assert.equal(security.abuseTracker.size(), 1);
+  } finally {
+    security.dispose();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.promises.rm(pubDir, { recursive: true, force: true });
   }
 });

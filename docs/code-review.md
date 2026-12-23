@@ -107,3 +107,67 @@ All **9 `P1` findings** and **10 targeted `P2` improvements** from the initial r
 2. `test/server.test.js`: `/download/pulsegif.apk` (present + absent) was verified empirically here; adding an explicit test assertion in `test/server.test.js` is optional polish.
 
 **Addendum Verdict: `APPROVED`**
+
+---
+
+## Code Review Addendum 2 (Backend Security Hardening & Android Web Blank-Page Fix)
+
+| Field | Value |
+| --- | --- |
+| **Addendum Date** | 2026-12-23 |
+| **Verdict** | **`CHANGES_REQUESTED`** (`0` P0 · `2` P1 · `6` P2) |
+| **Automated Checks** | `npm run lint` (`pass`) · `node --test test/server.test.js` (`21/21` pass) · `flutter analyze --no-pub` (`No issues found`) · `flutter test --no-pub` (`11/11` pass) |
+| **Artifact Parity** | `public/main.dart.js`, `public/flutter_bootstrap.js`, and `public/downloads/pulsegif.apk` are byte-identical to `flutter_app/build/web/*` and `/home/antigravity/x-gif-saver.apk` (`17,345,906 B`); `node_modules/` `102 MB` raw, `public/` `58 MB` raw; `ffmpeg-static/ffmpeg` intact (`79.8 MB`, `-rwxr-xr-x`). |
+
+### Summary by Track
+- **Track 1 — Backend Security & Abuse Resilience:** Strong L7 defense-in-depth overall (`src/security.js`, `server.js`, `src/resolver.js`, `src/ssrf.js`, `src/converter.js`, `docs/security-audit.md`). CSP matches Flutter Web CanvasKit (`wasm-unsafe-eval`, `https://www.gstatic.com`, `worker-src 'self' blob:`), Google Fonts, and `twimg.com` thumbnails (`saveGif` `blob:` downloads work). IPv6 `/64` bucketing & `::ffff:` stripping (dotted & hex) work cleanly; all Maps/caches/in-flight sets are bounded with LRU eviction and `.unref()` timers; `-protocol_whitelist file` is passed before every FFmpeg `-i`; multi-tier rate limiters are atomic (`peek` → `consume`) with proper `RateLimit-*` / `Retry-After` headers; all new `ERROR_MESSAGES` pass the banned-term copy audit; native Android APK (no `Origin` / `Sec-Fetch-Site`) and cross-site `/download/pulsegif.apk` links work. Two small `P1` fixes remain (`P1-A1`, `P1-A2`).
+- **Track 2 — Flutter Android Web Paste → Get GIF Blank-Page Fix:** **Clean — zero crashes or focus-lock regressions.** `_dismissInputBeforeSubmit()` clears composing range and hides soft keyboard; `focusNode.canRequestFocus` toggles cleanly off during `isBusy` and restores on `idle`/`EMPTY_INPUT`/`INVALID_URL`/errors (user can immediately re-focus and edit); `IgnorePointer` gates `TextField` only while busy; `MediaQuery` clamps negative `viewInsets`/`padding` while `resizeToAvoidBottomInset: !isAndroidWeb` + `extraBottomInset` (capped `600 px`) avoids the Android Chrome double-resize blank-page bug without dropping keyboard scroll room; `_scheduleScrollClamp()` keeps scroll offsets in bounds; `ErrorWidget.builder` copy is friendly and jargon-free; `url_parser.dart` strips zero-width chars (`\u200B-\u200D\uFEFF`).
+
+---
+
+### Findings
+
+#### `P1` (Action Required)
+
+1. **`P1-A1` · `Sec-Fetch-Site: cross-site` Unconditionally Blocks Explicitly Allowlisted Origins on `/api/*`**
+   - **File & Lines:** `server.js:512-527`, `src/security.js:18-21`
+   - **Evidence (empirically reproduced):** Sending `Origin: https://pulsegif.cloud.run` + `Sec-Fetch-Site: cross-site` to `GET /api/health` returns **`403 FORBIDDEN`** even though `https://pulsegif.cloud.run` is explicitly in `DEFAULT_ALLOWED_ORIGINS`. Because `pulsegif.cloud.run` and `us-west2.run.app` are distinct eTLD+1 sites (as are `localhost:5173` and `127.0.0.1:8080`), any cross-domain allowlisted frontend (or `ALLOWED_ORIGINS` override) is blocked. *(Same-origin Web requests and no-`Origin` native APK requests continue to pass.)*
+   - **Fix:** Allow `cross-site` only when `origin` is present and allowlisted:
+     ```js
+     if (fetchSite === 'cross-site' && !(origin && originPolicy.isOriginAllowed(origin))) {
+       sendError(res, appError(403, 'FORBIDDEN'));
+       return;
+     }
+     ```
+
+2. **`P1-A2` · `package.json` Removed `"trustedDependencies": ["ffmpeg-static"]`**
+   - **File & Lines:** `package.json:1-26`
+   - **Defect:** `"trustedDependencies": ["ffmpeg-static"]` was dropped when `devDependencies` (`eslint`) were added. The binary is currently present on disk (so the current upload works), but any future clean `bun install` will silently skip downloading `ffmpeg-static`'s binary, breaking `/api/health` (`503 degraded`) and all conversions.
+   - **Fix:** Restore `"trustedDependencies": ["ffmpeg-static"]` in `package.json`.
+
+#### `P2` (Minor / Informational)
+
+1. **`P2-A1` · `SemanticsBinding.instance.ensureSemantics()` Removed on Web** (`flutter_app/lib/main.dart:5-47`): Removing `ensureSemantics()` may avoid Android Chrome IME overlay conflicts, but disables the eager accessibility tree on desktop Web browsers (screen readers/automation). Consider restoring conditionally: `if (kIsWeb && defaultTargetPlatform != TargetPlatform.android) { SemanticsBinding.instance.ensureSemantics(); }`.
+2. **`P2-A2` · Zero-Width Char Stripping Missing from `src/url-parser.js`** (`src/url-parser.js:115` vs `flutter_app/lib/src/services/url_parser.dart:20,124`): Empirically reproduced: `parseTweetInput('\u200Bhttps://x.com/u/status/1773005814061511090\uFEFF')` returns `INVALID_URL` on Node while Dart accepts it (`pulse_controller.dart:368` strips before calling `/api/resolve`, so app UI works, but direct API/parser parity diverges). Strip `/[\u200B-\u200D\uFEFF]/g` in `src/url-parser.js`.
+3. **`P2-A3` · `handleApkDownload` Sync Error Guard on Slot Release** (`server.js:790-816`): If `res.setHeader(...)` or `fs.createReadStream(apkPath)` threw synchronously after `apkGlobalGuard.acquire(null)`, the outer `catch` does not call `slot.release()`. Wrap lines `796-813` in `try { ... } catch (err) { slot.release(); throw err; }`.
+4. **`P2-A4` · Shared-NAT `429` Escalation to Full-IP Ban** (`server.js:409-412, 448-452`): Repeated `429`s (8 in 10 min) record strikes that trigger a `60s → 300s → 900s` ban returning JSON `429` even on `GET /` and `/api/health`. Intentional per `docs/security-audit.md`; monitor for false positives on CGNAT/office NATs.
+5. **`P2-A5` · Minor Scroll-Clamp Coalescing & `node_modules` DevDeps Size** (`flutter_app/lib/src/app.dart:101-116`, `package.json:20-24`, `.gcloudignore`): Guard `_scheduleScrollClamp()` with a `_scrollClampScheduled` boolean so keystrokes/timer ticks don't queue duplicate post-frame callbacks; optionally exclude `node_modules/eslint*` and `node_modules/@eslint*` in `.gcloudignore` (saves ~16 MB raw).
+6. **`P2-A6` · Minor Hardening/Hygiene Notes** (`src/resolver.js:41-52`, `server.js:693-694, 972-979`): `sanitizeHttpsImageUrl` permits any HTTPS host (CSP restricts browser loads to `twimg.com`); `security.dispose()` doesn't stop module-level `defaultResolveCache` (safe via `.unref()`); `releaseAll` listeners on `res` in `/api/download?format=mp4` aren't explicitly detached in `finally` (harmless since `releaseAll` is idempotent).
+
+### Spot-Check Matrix
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| CSP vs Flutter Web CanvasKit / Fonts / Twimg / `blob:` | **Pass** | All required directives/origins present (`src/security.js:29`). |
+| Native Android APK & cross-site `/download/pulsegif.apk` | **Pass** | No-`Origin` API calls allowed; `CORP: cross-origin` on APK route; `415` JSON guard matches `gif_api_client.dart`. |
+| Allowlisted cross-domain `Origin` + `Sec-Fetch-Site: cross-site` | **Fail** | Blocked with `403` (`P1-A1`). |
+| IPv6 `/64`, `::ffff:` (dotted & hex), zone IDs, malformed IPs | **Pass** | Empirically verified (`::ffff:127.0.0.1`, `::ffff:7f00:0001`, `::1`, `fe80::1%eth0`, `192.0.2.1%0`, `not-an-ip`). |
+| Bounded memory, LRU eviction, `.unref()` timers, `dispose()` | **Pass** | Verified across all Maps (`createRateLimiter`, `createAbuseTracker`, `createConcurrencyGuard`, `createResolveCache`, `inFlight`). |
+| Concurrency slot safety (convert, MP4 proxy, APK) | **Pass (P2 note)** | Idempotent `release()` on `finish`/`close`/`error`/`finally`; minor sync guard `P2-A3`. |
+| Scanner regex false positives | **Pass** | Verified `/api/git`, `/api/resolve`, `/download/pulsegif.apk`, `/my-wp-admin-note` all `false`. |
+| Atomic multi-tier rate limiting & `RateLimit-*` headers | **Pass** | `peek()` before `consume()`; `pickTightest` accurate; `Retry-After` emitted on `429`. |
+| Copy audit (backend `ERROR_MESSAGES` & frontend UI) | **Pass** | `test/server.test.js` copy audit passes with 0 banned terms. |
+| `package.json` `trustedDependencies` | **Fail** | Dropped `"ffmpeg-static"` (`P1-A2`). |
+| Flutter Web Paste → Get GIF fix (focus, `IgnorePointer`, `MediaQuery`, scroll clamp, `ErrorWidget`, parity) | **Pass (P2 notes)** | Clean; `P2-A1` (`ensureSemantics()`) & `P2-A2` (server zero-width strip). |
+
+**Addendum 2 Verdict: `CHANGES_REQUESTED`** (`0` P0 · `2` P1 · `6` P2)
