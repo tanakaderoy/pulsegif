@@ -41,6 +41,8 @@ const {
   isScannerProbe,
   normalizeClientKey,
 } = require('./src/security');
+const { createLogger, extractTraceId } = require('./src/logger');
+const { isLikelyBot, visitorHash } = require('./src/visitor');
 
 const PUBLIC_DIR = path.resolve(__dirname, 'public');
 const RATE_WINDOW_MS = 60_000;
@@ -49,6 +51,13 @@ const APK_WINDOW_MS = 15 * 60_000;
 const DEFAULT_APK_RELEASE_URL =
   'https://github.com/tanakaderoy/pulsegif/releases/latest/download/pulsegif.apk';
 const PATH_TRAVERSAL_RE = /(?:^|[/\\])\.\.(?:[/\\]|$)/;
+const KNOWN_LOG_ROUTES = new Set([
+  '/api/health',
+  '/api/resolve',
+  '/api/convert',
+  '/api/download',
+  '/download/pulsegif.apk',
+]);
 
 const MIME_TYPES = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -82,10 +91,20 @@ const NO_CACHE_FILES = new Set([
   'manifest.json',
 ]);
 
-function sendError(res, err, { abuseTracker, clientKey } = {}) {
+function normalizeLogRoute(rawPathname) {
+  return KNOWN_LOG_ROUTES.has(rawPathname) ? rawPathname : 'other';
+}
+
+function sendError(res, err, { abuseTracker, clientKey, onRateLimited } = {}) {
   const resolved = err instanceof AppError ? err : appError(500, 'INTERNAL_ERROR');
   if (abuseTracker && clientKey && resolved.code === 'INVALID_MEDIA_URL') {
     abuseTracker.recordStrike(clientKey, 'ssrf_probe');
+  }
+  if (
+    typeof onRateLimited === 'function' &&
+    (resolved.code === 'RATE_LIMITED' || resolved.code === 'SERVER_BUSY')
+  ) {
+    onRateLimited(resolved.code);
   }
   if (resolved.retryAfter) {
     res.setHeader('Retry-After', String(resolved.retryAfter));
@@ -168,13 +187,32 @@ function parseConvertParams(params) {
   return { safeUrl, quality, resolvedType, filename };
 }
 
-function streamConvertedGif(req, res, converter, validated, { onDone } = {}) {
+function streamConvertedGif(
+  req,
+  res,
+  converter,
+  validated,
+  { onDone, onResult, nowFn = () => Date.now() } = {},
+) {
+  const startedAt = nowFn();
   let doneCalled = false;
+  let resultReported = false;
   const finishSlot = () => {
     if (doneCalled) return;
     doneCalled = true;
     if (typeof onDone === 'function') {
       onDone();
+    }
+  };
+  const reportResult = (fields) => {
+    if (resultReported) return;
+    resultReported = true;
+    if (typeof onResult === 'function') {
+      onResult({
+        quality: validated.quality,
+        durationMs: Math.max(0, nowFn() - startedAt),
+        ...fields,
+      });
     }
   };
 
@@ -195,14 +233,25 @@ function streamConvertedGif(req, res, converter, validated, { onDone } = {}) {
     })
     .then((result) => {
       if (controller.signal.aborted || res.destroyed || res.headersSent) {
+        reportResult({ ok: false, errorCode: 'UPSTREAM_UNAVAILABLE' });
         finishSlot();
         return result.cleanup();
       }
 
       let cleanupStarted = false;
-      const runCleanup = () => {
+      const runCleanup = (completedOk = false) => {
         if (cleanupStarted) return;
         cleanupStarted = true;
+        if (completedOk) {
+          reportResult({
+            ok: true,
+            bytes: result.bytes,
+            width: result.width,
+            height: result.height,
+          });
+        } else {
+          reportResult({ ok: false, errorCode: 'UPSTREAM_UNAVAILABLE' });
+        }
         finishSlot();
         result.cleanup();
       };
@@ -218,18 +267,20 @@ function streamConvertedGif(req, res, converter, validated, { onDone } = {}) {
 
       const stream = fs.createReadStream(result.outPath);
       stream.on('error', () => {
-        runCleanup();
+        runCleanup(false);
         if (!res.destroyed) res.destroy();
       });
-      res.once('finish', runCleanup);
+      res.once('finish', () => runCleanup(true));
       res.once('close', () => {
         stream.destroy();
-        runCleanup();
+        runCleanup(Boolean(res.writableEnded));
       });
       stream.pipe(res);
       return undefined;
     })
     .catch((err) => {
+      const errorCode = err instanceof AppError ? err.code : 'INTERNAL_ERROR';
+      reportResult({ ok: false, errorCode });
       finishSlot();
       throw err;
     })
@@ -239,7 +290,7 @@ function streamConvertedGif(req, res, converter, validated, { onDone } = {}) {
 }
 
 function createApp({
-  converter = createConverterPool(),
+  converter,
   resolveFn = resolveTweetMedia,
   proxyMp4Fn = proxyTwimgStream,
   publicDir = PUBLIC_DIR,
@@ -270,10 +321,45 @@ function createApp({
   allowLocalhostOrigins = !process.env.K_SERVICE,
   trustProxy = Boolean(process.env.K_SERVICE),
   nowFn = () => Date.now(),
+  logger = createLogger({ nowFn }),
+  visitorHashSecret = process.env.VISITOR_HASH_SECRET,
 } = {}) {
   const app = express();
   app.disable('x-powered-by');
   const resolvedApkReleaseUrl = normalizeApkReleaseUrl(apkReleaseUrl);
+  const activeConverter = converter || createConverterPool({ logger });
+
+  let effectiveVisitorSecret =
+    typeof visitorHashSecret === 'string' && visitorHashSecret.trim()
+      ? visitorHashSecret.trim()
+      : '';
+  if (!effectiveVisitorSecret) {
+    effectiveVisitorSecret = crypto.randomBytes(32).toString('hex');
+    logger.warn('VISITOR_HASH_SECRET is unset; using ephemeral random secret for this process');
+  }
+
+  const emitEvent = (req, name, fields = {}) => {
+    if (!req || req.isBot) return;
+    const payload = {
+      visitor: req.visitorHash,
+      bot: false,
+      ...fields,
+    };
+    if (req.traceId) payload.traceId = req.traceId;
+    logger.event(name, payload);
+  };
+
+  const respondError = (req, res, err, extra = {}) => {
+    sendError(res, err, {
+      ...extra,
+      onRateLimited: (code) => {
+        emitEvent(req, 'rate_limited', {
+          route: req?.logRoute || 'other',
+          code,
+        });
+      },
+    });
+  };
 
   const originPolicy = createOriginPolicy({
     allowedOrigins,
@@ -424,7 +510,7 @@ function createApp({
     applyRateLimitHeaders(res, result);
     if (!result.allowed) {
       abuseTracker.recordStrike(req.clientKey, 'rate_limited');
-      sendError(res, appError(429, 'RATE_LIMITED', { retryAfter: result.retryAfter }));
+      respondError(req, res, appError(429, 'RATE_LIMITED', { retryAfter: result.retryAfter }));
       return false;
     }
     return true;
@@ -435,14 +521,14 @@ function createApp({
     applyRateLimitHeaders(res, result);
     if (!result.allowed) {
       abuseTracker.recordStrike(req.clientKey, 'rate_limited');
-      sendError(res, appError(429, 'RATE_LIMITED', { retryAfter: result.retryAfter }));
+      respondError(req, res, appError(429, 'RATE_LIMITED', { retryAfter: result.retryAfter }));
       return false;
     }
     return true;
   };
 
-  // Top-of-pipeline: security headers, client IP normalization, temporary bans,
-  // URL length cap, HTTP method allowlist, and early traversal/scanner probe checks.
+  // Top-of-pipeline: security headers, client IP normalization, request logging,
+  // temporary bans, URL length cap, HTTP method allowlist, and early probe checks.
   app.use((req, res, next) => {
     const rawUrl = req.originalUrl || req.url || '/';
     const rawPathname = rawUrl.split('?')[0];
@@ -461,20 +547,61 @@ function createApp({
     const clientKey = normalizeClientKey(extractClientIp(req, { trustProxy }));
     req.clientKey = clientKey;
 
+    const userAgent = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
+    req.isBot = isLikelyBot(userAgent);
+    req.visitorHash = visitorHash(clientKey, userAgent, { secret: effectiveVisitorSecret, nowFn });
+    req.traceId = extractTraceId(req.headers['x-cloud-trace-context']);
+    req.logRoute = normalizeLogRoute(rawPathname);
+
+    const requestStartedAt = nowFn();
+    let requestLogged = false;
+    const logRequest = () => {
+      if (requestLogged) return;
+      requestLogged = true;
+      const status = res.statusCode || 200;
+      const route = req.logRoute || 'other';
+      if (route === 'asset' && status < 400) {
+        return;
+      }
+      const rawBytes =
+        typeof res.locals?.logBytes === 'number'
+          ? res.locals.logBytes
+          : Number(res.getHeader('content-length')) || 0;
+      const fields = {
+        type: 'request',
+        route,
+        method: req.method,
+        status,
+        latencyMs: Math.max(0, nowFn() - requestStartedAt),
+        bytes: rawBytes,
+        bot: req.isBot,
+      };
+      if (req.traceId) fields.traceId = req.traceId;
+      if (status >= 500) {
+        logger.error('request', fields);
+      } else if (status >= 400) {
+        logger.warn('request', fields);
+      } else {
+        logger.info('request', fields);
+      }
+    };
+    res.once('finish', logRequest);
+    res.once('close', logRequest);
+
     const ban = abuseTracker.checkBan(clientKey);
     if (ban.banned) {
-      sendError(res, appError(429, 'RATE_LIMITED', { retryAfter: ban.retryAfter }));
+      respondError(req, res, appError(429, 'RATE_LIMITED', { retryAfter: ban.retryAfter }));
       return;
     }
 
     if (rawUrl.length > maxUrlLength) {
-      sendError(res, appError(414, 'URI_TOO_LONG'));
+      respondError(req, res, appError(414, 'URI_TOO_LONG'));
       return;
     }
 
     if (!ALLOWED_METHODS.includes(req.method)) {
       res.setHeader('Allow', ALLOW_HEADER_VALUE);
-      sendError(res, appError(405, 'METHOD_NOT_ALLOWED'));
+      respondError(req, res, appError(405, 'METHOD_NOT_ALLOWED'));
       return;
     }
 
@@ -508,7 +635,7 @@ function createApp({
     if (isScannerProbe(rawPathname) || isScannerProbe(decodedPathname)) {
       abuseTracker.recordStrike(clientKey, 'scanner_probe');
       if (isApiRoute) {
-        sendError(res, appError(404, 'NOT_FOUND'));
+        respondError(req, res, appError(404, 'NOT_FOUND'));
       } else {
         res.status(404).type('text/plain').send('Not found');
       }
@@ -528,7 +655,7 @@ function createApp({
   app.use('/api', (req, res, next) => {
     const origin = req.headers.origin;
     if (origin !== undefined && !originPolicy.isOriginAllowed(origin)) {
-      sendError(res, appError(403, 'FORBIDDEN'));
+      respondError(req, res, appError(403, 'FORBIDDEN'));
       return;
     }
     const fetchSite =
@@ -536,7 +663,7 @@ function createApp({
         ? req.headers['sec-fetch-site'].trim().toLowerCase()
         : '';
     if (fetchSite === 'cross-site' && !(origin && originPolicy.isOriginAllowed(origin))) {
-      sendError(res, appError(403, 'FORBIDDEN'));
+      respondError(req, res, appError(403, 'FORBIDDEN'));
       return;
     }
     next();
@@ -569,7 +696,7 @@ function createApp({
   // Enforce application/json on POST /api/resolve and POST /api/convert (blocks HTML <form> CSRF)
   app.use(['/api/resolve', '/api/convert'], (req, res, next) => {
     if (req.method === 'POST' && !isJsonContentType(req.headers['content-type'])) {
-      sendError(res, appError(415, 'UNSUPPORTED_MEDIA_TYPE'));
+      respondError(req, res, appError(415, 'UNSUPPORTED_MEDIA_TYPE'));
       return;
     }
     next();
@@ -585,21 +712,21 @@ function createApp({
     }
     if (err.type === 'entity.too.large') {
       abuseTracker.recordStrike(req.clientKey, 'payload_too_large');
-      sendError(res, appError(413, 'PAYLOAD_TOO_LARGE'));
+      respondError(req, res, appError(413, 'PAYLOAD_TOO_LARGE'));
       return;
     }
     if (err instanceof SyntaxError && err.status === 400) {
-      sendError(res, appError(400, 'INVALID_PARAMETER'));
+      respondError(req, res, appError(400, 'INVALID_PARAMETER'));
       return;
     }
-    sendError(res, err, { abuseTracker, clientKey: req.clientKey });
+    respondError(req, res, err, { abuseTracker, clientKey: req.clientKey });
   });
 
   app.get('/api/health', async (req, res) => {
     if (!enforceMultiLimit(checkHealthLimit, req, res)) {
       return;
     }
-    const ffmpegOk = await converter.isFfmpegAvailable();
+    const ffmpegOk = await activeConverter.isFfmpegAvailable();
     if (ffmpegOk) {
       res.status(200).json({ status: 'ok', ffmpeg: true });
       return;
@@ -618,9 +745,15 @@ function createApp({
         throw appError(400, parsed.code);
       }
       const payload = await resolveFn(parsed.tweetId);
+      emitEvent(req, 'resolve', {
+        ok: true,
+        mediaCount: Array.isArray(payload?.items) ? payload.items.length : 0,
+      });
       res.status(200).json(payload);
     } catch (err) {
-      sendError(res, err, { abuseTracker, clientKey: req.clientKey });
+      const resolvedErr = err instanceof AppError ? err : appError(500, 'INTERNAL_ERROR');
+      emitEvent(req, 'resolve', { ok: false, errorCode: resolvedErr.code });
+      respondError(req, res, err, { abuseTracker, clientKey: req.clientKey });
     }
   });
 
@@ -641,22 +774,26 @@ function createApp({
         tweetId: req.body?.tweetId,
       });
     } catch (err) {
-      sendError(res, err, { abuseTracker, clientKey: req.clientKey });
+      respondError(req, res, err, { abuseTracker, clientKey: req.clientKey });
       return;
     }
 
     const slot = convertIpGuard.acquire(req.clientKey);
     if (!slot.ok) {
-      sendError(res, appError(503, 'SERVER_BUSY', { retryAfter: slot.retryAfter }));
+      respondError(req, res, appError(503, 'SERVER_BUSY', { retryAfter: slot.retryAfter }));
       return;
     }
 
     try {
-      await streamConvertedGif(req, res, converter, validated, { onDone: slot.release });
+      await streamConvertedGif(req, res, activeConverter, validated, {
+        onDone: slot.release,
+        nowFn,
+        onResult: (fields) => emitEvent(req, 'convert', fields),
+      });
     } catch (err) {
       slot.release();
       if (!res.headersSent) {
-        sendError(res, err, { abuseTracker, clientKey: req.clientKey });
+        respondError(req, res, err, { abuseTracker, clientKey: req.clientKey });
       } else if (!res.destroyed) {
         res.destroy();
       }
@@ -685,20 +822,20 @@ function createApp({
       index = parseNonNegativeInt(req.query.index, 0);
       total = parsePositiveInt(req.query.total, 1);
     } catch (err) {
-      sendError(res, err, { abuseTracker, clientKey: req.clientKey });
+      respondError(req, res, err, { abuseTracker, clientKey: req.clientKey });
       return;
     }
 
     if (format === 'mp4') {
       const ipSlot = convertIpGuard.acquire(req.clientKey);
       if (!ipSlot.ok) {
-        sendError(res, appError(503, 'SERVER_BUSY', { retryAfter: ipSlot.retryAfter }));
+        respondError(req, res, appError(503, 'SERVER_BUSY', { retryAfter: ipSlot.retryAfter }));
         return;
       }
       const proxySlot = mp4ProxyGuard.acquire(req.clientKey);
       if (!proxySlot.ok) {
         ipSlot.release();
-        sendError(res, appError(503, 'SERVER_BUSY', { retryAfter: proxySlot.retryAfter }));
+        respondError(req, res, appError(503, 'SERVER_BUSY', { retryAfter: proxySlot.retryAfter }));
         return;
       }
 
@@ -722,10 +859,16 @@ function createApp({
       };
       res.on('close', onClose);
       try {
-        await proxyMp4Fn(safeUrl, res, { filename, signal: controller.signal });
+        const proxyResult = await proxyMp4Fn(safeUrl, res, { filename, signal: controller.signal });
+        if (typeof proxyResult?.bytes === 'number') {
+          res.locals.logBytes = proxyResult.bytes;
+        }
+        emitEvent(req, 'download_mp4', { ok: true, bytes: proxyResult?.bytes ?? 0 });
       } catch (err) {
+        const errorCode = err instanceof AppError ? err.code : 'INTERNAL_ERROR';
+        emitEvent(req, 'download_mp4', { ok: false, errorCode });
         if (!res.headersSent) {
-          sendError(res, err, { abuseTracker, clientKey: req.clientKey });
+          respondError(req, res, err, { abuseTracker, clientKey: req.clientKey });
         } else if (!res.destroyed) {
           res.destroy();
         }
@@ -748,22 +891,26 @@ function createApp({
         tweetId: typeof req.query.tweetId === 'string' ? req.query.tweetId : undefined,
       });
     } catch (err) {
-      sendError(res, err, { abuseTracker, clientKey: req.clientKey });
+      respondError(req, res, err, { abuseTracker, clientKey: req.clientKey });
       return;
     }
 
     const slot = convertIpGuard.acquire(req.clientKey);
     if (!slot.ok) {
-      sendError(res, appError(503, 'SERVER_BUSY', { retryAfter: slot.retryAfter }));
+      respondError(req, res, appError(503, 'SERVER_BUSY', { retryAfter: slot.retryAfter }));
       return;
     }
 
     try {
-      await streamConvertedGif(req, res, converter, validated, { onDone: slot.release });
+      await streamConvertedGif(req, res, activeConverter, validated, {
+        onDone: slot.release,
+        nowFn,
+        onResult: (fields) => emitEvent(req, 'convert', fields),
+      });
     } catch (err) {
       slot.release();
       if (!res.headersSent) {
-        sendError(res, err, { abuseTracker, clientKey: req.clientKey });
+        respondError(req, res, err, { abuseTracker, clientKey: req.clientKey });
       } else if (!res.destroyed) {
         res.destroy();
       }
@@ -775,7 +922,7 @@ function createApp({
     if (!enforceNotFoundLimit(req, res)) {
       return;
     }
-    sendError(res, appError(404, 'NOT_FOUND'));
+    respondError(req, res, appError(404, 'NOT_FOUND'));
   });
 
   // Redirect Android APK downloads to GitHub Releases so zero APK storage/egress hits Cloud Run
@@ -786,8 +933,12 @@ function createApp({
     }
 
     if (!resolvedApkReleaseUrl) {
-      sendError(res, appError(404, 'NOT_FOUND'));
+      respondError(req, res, appError(404, 'NOT_FOUND'));
       return;
+    }
+
+    if (req.method === 'GET') {
+      emitEvent(req, 'apk_download');
     }
 
     res.status(302);
@@ -858,6 +1009,12 @@ function createApp({
     const sendFileSafely = async (filePath) => {
       const ext = path.extname(filePath).toLowerCase();
       const base = path.basename(filePath).toLowerCase();
+      const isHtmlPage = base === 'index.html';
+      req.logRoute = isHtmlPage ? 'page' : 'asset';
+      if (isHtmlPage && req.method === 'GET') {
+        const normalizedPath = decodedPath === '/' || decodedPath === '/index.html' ? '/' : 'spa';
+        emitEvent(req, 'page_view', { path: normalizedPath });
+      }
       res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
       res.setHeader('Content-Type', MIME_TYPES[ext] || 'application/octet-stream');
       if (NO_CACHE_FILES.has(base)) {
@@ -944,7 +1101,7 @@ function createApp({
 
   // Final error handler to prevent stack-trace leaks
   app.use((err, req, res, _next) => {
-    sendError(res, err, { abuseTracker, clientKey: req.clientKey });
+    respondError(req, res, err, { abuseTracker, clientKey: req.clientKey });
   });
 
   const security = {
@@ -962,18 +1119,19 @@ function createApp({
     },
   };
 
-  return { app, converter, security };
+  return { app, converter: activeConverter, security };
 }
 
 function startServer() {
   const PORT = Number(process.env.PORT) || 8080;
   const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
-  const { app, converter, security } = createApp();
+  const logger = createLogger();
+  const { app, converter, security } = createApp({ logger });
 
   cleanupOrphanTempFiles().catch(() => {});
 
   const server = app.listen(PORT, HOST, () => {
-    console.log(`PulseGIF listening on http://localhost:${PORT}`);
+    logger.info('PulseGIF listening', { port: PORT, host: HOST });
   });
 
   server.headersTimeout = 15_000;
@@ -986,7 +1144,7 @@ function startServer() {
   const shutdown = (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`Received ${signal}, shutting down cleanly...`);
+    logger.info('shutting down cleanly', { signal });
     converter.killAllActive();
     security.dispose();
     server.close(() => {
