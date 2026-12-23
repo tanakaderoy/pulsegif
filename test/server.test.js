@@ -39,6 +39,8 @@ const {
   isScannerProbe,
   normalizeClientKey,
 } = require('../src/security');
+const { createLogger, extractTraceId } = require('../src/logger');
+const { classifyUserAgent, isLikelyBot, visitorHash } = require('../src/visitor');
 const { DEFAULT_APK_RELEASE_URL, createApp } = require('../server');
 
 const CANONICAL_VECTORS = [
@@ -1839,5 +1841,289 @@ test('dev-mode omits HSTS, allows localhost origin, supports allowedOrigins over
     security.dispose();
     await new Promise((resolve) => server.close(resolve));
     await fs.promises.rm(pubDir, { recursive: true, force: true });
+  }
+});
+
+test('visitorHash rotates daily, differs by secret, emits 16 hex chars, and classifies bots/UAs coarsely', () => {
+  const day1 = Date.parse('2026-12-23T10:00:00Z');
+  const day1Later = Date.parse('2026-12-23T23:59:59Z');
+  const day2 = Date.parse('2026-12-24T00:00:00Z');
+  const ua = 'Mozilla/5.0 (Linux; Android 14) Chrome/126.0.0.0 Mobile Safari/537.36';
+
+  const h1 = visitorHash('198.51.100.42', ua, { secret: 'secret-a', nowFn: () => day1 });
+  const h1Later = visitorHash('198.51.100.42', ua, { secret: 'secret-a', nowFn: () => day1Later });
+  const h2 = visitorHash('198.51.100.42', ua, { secret: 'secret-a', nowFn: () => day2 });
+  const hOtherSecret = visitorHash('198.51.100.42', ua, { secret: 'secret-b', nowFn: () => day1 });
+
+  assert.match(h1, /^[0-9a-f]{16}$/);
+  assert.equal(h1, h1Later);
+  assert.notEqual(h1, h2);
+  assert.notEqual(h1, hOtherSecret);
+
+  assert.equal(classifyUserAgent(ua), 'chrome');
+  assert.equal(classifyUserAgent('Mozilla/5.0 (Macintosh) Firefox/128.0'), 'firefox');
+  assert.equal(classifyUserAgent('Mozilla/5.0 (iPhone) Version/17.0 Safari/605.1.15'), 'safari');
+  assert.equal(classifyUserAgent('Dart/3.14 (dart:io)'), 'android-app');
+  assert.equal(classifyUserAgent('CustomClient/1.0'), 'other');
+
+  assert.equal(isLikelyBot(''), true);
+  assert.equal(isLikelyBot('curl/8.5.0'), true);
+  assert.equal(isLikelyBot('GoogleStackdriverMonitoring/1.0'), true);
+  assert.equal(isLikelyBot(ua), false);
+
+  assert.equal(extractTraceId('0123456789abcdef0123456789abcdef/42;o=1'), '0123456789abcdef0123456789abcdef');
+  assert.equal(extractTraceId('not-a-valid-trace'), null);
+});
+
+test('structured logger emits valid Cloud Logging JSON with trace correlation and zero PII/URL/UA leakage', async () => {
+  const pubDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pulsegif-obs-pub-'));
+  const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'pulsegif-obs-work-'));
+  await fs.promises.writeFile(path.join(pubDir, 'index.html'), '<!doctype html><h1>PulseGIF</h1>');
+  await fs.promises.writeFile(path.join(pubDir, 'main.dart.js'), 'console.log("app");');
+  const fakeGif = path.join(workDir, 'out.gif');
+  await fs.promises.writeFile(
+    fakeGif,
+    Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x20, 0x00, 0x10, 0x00, 0x00, 0x3b]),
+  );
+
+  const lines = [];
+  const prevProject = process.env.GOOGLE_CLOUD_PROJECT;
+  process.env.GOOGLE_CLOUD_PROJECT = 'demo-project-123';
+  const now = Date.parse('2026-12-23T18:00:00Z');
+  let shouldFailConvert = false;
+
+  const logger = createLogger({
+    write: (line) => lines.push(line),
+    nowFn: () => now,
+  });
+
+  const { app, security } = createApp({
+    publicDir: pubDir,
+    trustProxy: true,
+    logger,
+    visitorHashSecret: 'test-visitor-secret',
+    nowFn: () => now,
+    resolveRateLimit: 10,
+    convertRateLimit: 10,
+    apkRateLimit: 1,
+    resolveFn: async (tweetId) => ({
+      tweetId,
+      items: [{ url: 'https://video.twimg.com/tweet_video/test.mp4', type: 'gif' }],
+    }),
+    proxyMp4Fn: async (_url, res) => {
+      res.setHeader('Content-Type', 'video/mp4');
+      res.end(Buffer.from('0000ftyp'));
+      return { bytes: 8 };
+    },
+    converter: {
+      isFfmpegAvailable: async () => true,
+      killAllActive: () => {},
+      convertRemoteMp4ToGif: async () => {
+        if (shouldFailConvert) {
+          const err = new Error('fail');
+          err.name = 'AppError';
+          throw Object.assign(err, { status: 500, code: 'INTERNAL_ERROR' });
+        }
+        return {
+          outPath: fakeGif,
+          bytes: 12,
+          width: 32,
+          height: 16,
+          cleanup: async () => {},
+        };
+      },
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const humanUa = 'Mozilla/5.0 (X11; Linux x86_64) Chrome/126.0.0.0 Safari/537.36';
+  const traceId = 'abcdef0123456789abcdef0123456789';
+  const waitForLogs = async (predicate) => {
+    for (let i = 0; i < 30; i += 1) {
+      const parsed = lines.map((line) => JSON.parse(line));
+      if (predicate(parsed)) return parsed;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return lines.map((line) => JSON.parse(line));
+  };
+
+  try {
+    // 1. Page view on "/" and SPA route, with trace header; static asset skipped at INFO
+    const home = await fetch(`${base}/?secretQuery=doNotLogMe`, {
+      headers: {
+        'user-agent': humanUa,
+        'x-forwarded-for': '203.0.113.77',
+        'x-cloud-trace-context': `${traceId}/999;o=1`,
+      },
+    });
+    assert.equal(home.status, 200);
+    await home.text();
+
+    const spa = await fetch(`${base}/some/route`, {
+      headers: { 'user-agent': humanUa, 'x-forwarded-for': '203.0.113.77' },
+    });
+    assert.equal(spa.status, 200);
+    await spa.text();
+
+    const asset = await fetch(`${base}/main.dart.js`, {
+      headers: { 'user-agent': humanUa, 'x-forwarded-for': '203.0.113.77' },
+    });
+    assert.equal(asset.status, 200);
+    await asset.text();
+
+    // 2. Bot UA gets served but emits zero analytics events
+    const botHome = await fetch(`${base}/`, {
+      headers: {
+        'user-agent': 'GoogleStackdriverMonitoring/1.0',
+        'x-forwarded-for': '203.0.113.88',
+      },
+    });
+    assert.equal(botHome.status, 200);
+    await botHome.text();
+
+    // 3. Resolve + Convert (ok: true and ok: false -> 5xx ERROR)
+    const resolveRes = await fetch(`${base}/api/resolve`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'user-agent': humanUa,
+        'x-forwarded-for': '203.0.113.77',
+      },
+      body: JSON.stringify({ input: 'https://x.com/tester/status/1773005814061511090' }),
+    });
+    assert.equal(resolveRes.status, 200);
+    await resolveRes.json();
+
+    const convOk = await fetch(`${base}/api/convert`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'user-agent': humanUa,
+        'x-forwarded-for': '203.0.113.77',
+      },
+      body: JSON.stringify({
+        mp4Url: 'https://video.twimg.com/tweet_video/test.mp4',
+        quality: 'compact',
+      }),
+    });
+    assert.equal(convOk.status, 200);
+    await convOk.arrayBuffer();
+
+    shouldFailConvert = true;
+    const convFail = await fetch(`${base}/api/convert`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'user-agent': humanUa,
+        'x-forwarded-for': '203.0.113.77',
+      },
+      body: JSON.stringify({ mp4Url: 'https://video.twimg.com/tweet_video/test.mp4' }),
+    });
+    assert.equal(convFail.status, 500);
+    await convFail.json();
+
+    // 4. MP4 download + APK redirect + 429 rate_limited event + 4xx WARNING log
+    const mp4Res = await fetch(
+      `${base}/api/download?format=mp4&url=${encodeURIComponent('https://video.twimg.com/tweet_video/test.mp4')}`,
+      { headers: { 'user-agent': humanUa, 'x-forwarded-for': '203.0.113.77' } },
+    );
+    assert.equal(mp4Res.status, 200);
+    await mp4Res.arrayBuffer();
+
+    const apkOk = await fetch(`${base}/download/pulsegif.apk`, {
+      redirect: 'manual',
+      headers: { 'user-agent': humanUa, 'x-forwarded-for': '203.0.113.77' },
+    });
+    assert.equal(apkOk.status, 302);
+    await apkOk.text();
+
+    const apkLimited = await fetch(`${base}/download/pulsegif.apk`, {
+      redirect: 'manual',
+      headers: { 'user-agent': humanUa, 'x-forwarded-for': '203.0.113.77' },
+    });
+    assert.equal(apkLimited.status, 429);
+    await apkLimited.json();
+
+    const entries = await waitForLogs((parsed) => {
+      const convEvents = parsed.filter((e) => e.type === 'analytics' && e.event === 'convert');
+      const rlEvents = parsed.filter((e) => e.type === 'analytics' && e.event === 'rate_limited');
+      return convEvents.length >= 2 && rlEvents.length >= 1;
+    });
+
+    // Never log raw IP, query string, tweet URL/ID, handle, or full UA
+    const combined = lines.join('\n');
+    assert.doesNotMatch(combined, /203\.0\.113\.77/);
+    assert.doesNotMatch(combined, /203\.0\.113\.88/);
+    assert.doesNotMatch(combined, /doNotLogMe/);
+    assert.doesNotMatch(combined, /1773005814061511090/);
+    assert.doesNotMatch(combined, /video\.twimg\.com/);
+    assert.doesNotMatch(combined, /Chrome\/126\.0\.0\.0/);
+
+    // Request logs: asset skipped at INFO, 5xx -> ERROR, 4xx -> WARNING, trace populated
+    const reqLogs = entries.filter((e) => e.type === 'request');
+    assert.equal(reqLogs.some((e) => e.route === 'asset'), false);
+    const homeReq = reqLogs.find((e) => e.route === 'page' && e.bot === false);
+    assert.ok(homeReq);
+    assert.equal(homeReq.severity, 'INFO');
+    assert.equal(homeReq.status, 200);
+    assert.equal(typeof homeReq.latencyMs, 'number');
+    assert.equal(
+      homeReq['logging.googleapis.com/trace'],
+      `projects/demo-project-123/traces/${traceId}`,
+    );
+
+    const errReq = reqLogs.find((e) => e.route === '/api/convert' && e.status === 500);
+    assert.ok(errReq);
+    assert.equal(errReq.severity, 'ERROR');
+
+    const warnReq = reqLogs.find((e) => e.route === '/download/pulsegif.apk' && e.status === 429);
+    assert.ok(warnReq);
+    assert.equal(warnReq.severity, 'WARNING');
+
+    // Analytics events
+    const analytics = entries.filter((e) => e.type === 'analytics');
+    assert.equal(analytics.some((e) => e.bot === true), false);
+
+    const pageViews = analytics.filter((e) => e.event === 'page_view');
+    assert.deepEqual(
+      pageViews.map((e) => e.path),
+      ['/', 'spa'],
+    );
+    assert.match(pageViews[0].visitor, /^[0-9a-f]{16}$/);
+
+    const resolves = analytics.filter((e) => e.event === 'resolve');
+    assert.equal(resolves.length, 1);
+    assert.equal(resolves[0].ok, true);
+    assert.equal(resolves[0].mediaCount, 1);
+
+    const converts = analytics.filter((e) => e.event === 'convert');
+    assert.equal(converts.length, 2);
+    const convTrue = converts.find((e) => e.ok === true);
+    const convFalse = converts.find((e) => e.ok === false);
+    assert.ok(convTrue);
+    assert.equal(convTrue.quality, 'compact');
+    assert.equal(convTrue.bytes, 12);
+    assert.equal(convTrue.width, 32);
+    assert.equal(convTrue.height, 16);
+    assert.equal(typeof convTrue.durationMs, 'number');
+    assert.ok(convFalse);
+    assert.equal(convFalse.errorCode, 'INTERNAL_ERROR');
+
+    assert.equal(analytics.filter((e) => e.event === 'download_mp4' && e.ok === true).length, 1);
+    assert.equal(analytics.filter((e) => e.event === 'apk_download').length, 1);
+    const rl = analytics.find((e) => e.event === 'rate_limited');
+    assert.ok(rl);
+    assert.equal(rl.route, '/download/pulsegif.apk');
+    assert.equal(rl.code, 'RATE_LIMITED');
+  } finally {
+    if (prevProject === undefined) delete process.env.GOOGLE_CLOUD_PROJECT;
+    else process.env.GOOGLE_CLOUD_PROJECT = prevProject;
+    security.dispose();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.promises.rm(pubDir, { recursive: true, force: true });
+    await fs.promises.rm(workDir, { recursive: true, force: true });
   }
 });
