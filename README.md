@@ -90,7 +90,9 @@ PulseGIF tracks aggregate usage and service health using **structured JSON stdou
 - **Environment variables:**
   - `VISITOR_HASH_SECRET` — HMAC secret stored in Secret Manager (`visitor-hash-secret`) and mounted on Cloud Run. If unset locally, the server generates an ephemeral random secret per process and logs one `WARNING`.
   - `GOOGLE_CLOUD_PROJECT` — GCP project ID used to populate `logging.googleapis.com/trace` from `X-Cloud-Trace-Context` (omitted when unset).
-- **Dashboards & setup:** Reproducible setup scripts and dashboard configs live under `ops/observability/` (`setup.sh`, `dashboard.json`). View logs in **Logs Explorer** (`jsonPayload.type="analytics"`), daily unique visitors in **Log Analytics**, and metrics/alerts in **Cloud Monitoring**.
+- **Free-tier report (no admin roles):** `bash ops/observability/report.sh [days]` (default 7, max 30) reads the logs with only `roles/logging.viewer` and prints daily visitors, page views, the resolve → convert funnel, conversion success/latency/size/quality, user-facing error codes, rate limits, per-route request latency (p50/p95), status codes, Cloud Run 5xx, and server warnings. It never prints raw platform request logs, which contain URLs and IPs.
+- **Uptime check:** `.github/workflows/uptime.yml` checks `/api/health` (expects `{"status":"ok","ffmpeg":true}`), the home page (`200`), and the APK redirect (`302`) every 15 minutes, retrying 3 times. A failed run emails whoever last edited the schedule. Run it on demand with `gh workflow run uptime.yml`. GitHub pauses schedules after 60 days without repository activity.
+- **Dashboards & setup (needs admin roles):** Reproducible setup scripts and dashboard configs live under `ops/observability/` (`setup.sh`, `dashboard.json`). View logs in **Logs Explorer** (`jsonPayload.type="analytics"`), daily unique visitors in **Log Analytics**, and metrics/alerts in **Cloud Monitoring**. `setup.sh` needs project admin roles, which a Google-managed starter project does not grant; use `report.sh` and the uptime workflow there instead.
 
 ## Deploying to Cloud Run (Free Starter Tier)
 
