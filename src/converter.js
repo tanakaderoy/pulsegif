@@ -8,6 +8,7 @@ const path = require('node:path');
 const ffmpegStatic = require('ffmpeg-static');
 const { appError, downloadTwimgToFile } = require('./ssrf');
 const { sanitizeHandle } = require('./resolver');
+const { createLogger } = require('./logger');
 
 const TMP_DIR = os.tmpdir();
 const TMP_PREFIX = 'xgif-';
@@ -128,6 +129,7 @@ function createConverterPool({
   queueWaitMs = QUEUE_WAIT_MS,
   tmpDir = TMP_DIR,
   downloadFn = downloadTwimgToFile,
+  logger = createLogger(),
 } = {}) {
   let activeCount = 0;
   const waitQueue = [];
@@ -271,7 +273,11 @@ function createConverterPool({
         if (code !== 0) {
           const msg = stderrBuf.toString('utf8').trim();
           if (msg) {
-            console.error('[converter] media conversion exit', code, msg.slice(0, 500));
+            const safeMsg = msg
+              .replace(/https?:\/\/\S+/gi, '[redacted-url]')
+              .replace(/xgif-[0-9a-f-]+/gi, '[tmp-file]')
+              .slice(0, 500);
+            logger.warn('media conversion failed', { code, detail: safeMsg });
           }
           done(appError(422, 'UNSUPPORTED_MEDIA'));
           return;

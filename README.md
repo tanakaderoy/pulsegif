@@ -25,7 +25,8 @@ Paste any public X/Twitter post link to preview and download a **true looping `.
 | Path | Description |
 | --- | --- |
 | `server.js` | Express server, security middleware, API routes, cache-busted static serving, and `/download/pulsegif.apk` redirect to GitHub Releases |
-| `src/` | `security.js`, `url-parser.js`, `ssrf.js`, `resolver.js`, and `converter.js` |
+| `src/` | `security.js`, `url-parser.js`, `ssrf.js`, `resolver.js`, `converter.js`, `logger.js`, and `visitor.js` |
+| `ops/observability/` | Idempotent GCP setup script and Cloud Monitoring dashboard configuration |
 | `test/` | Node.js built-in test runner suite (`server.test.js`), including real `ffmpeg-static` conversion, abuse-resilience, and UI copy-audit tests |
 | `flutter_app/` | Flutter Web & Android client (`lib/`, `test/`, `web/`, `android/`) |
 | `docs/` | Product, design, architecture, security audit, code review, and QA documentation |
@@ -78,9 +79,22 @@ cd flutter_app
 flutter build apk --release --split-per-abi --dart-define=API_BASE_URL=https://pulsegif.cloud.run
 ```
 
+## Observability & Analytics
+
+PulseGIF tracks aggregate usage and service health using **structured JSON stdout logs** ingested by Google Cloud Logging and Cloud Monitoring — with **no cookies, no third-party scripts, and no client analytics SDK**.
+
+- **What is logged:**
+  - Compact request logs (`type: "request"`): normalized `route` (`/api/health`, `/api/resolve`, `/api/convert`, `/api/download`, `/download/pulsegif.apk`, `page`, `asset`, `other`), `method`, `status`, `latencyMs`, `bytes`, `bot`, and optional `logging.googleapis.com/trace`. Successful static `asset` requests are skipped to keep log volume low.
+  - Analytics events (`type: "analytics"`, skipped for bots): `page_view` (`path: "/" | "spa"`), `resolve` (`ok`, `errorCode`, `mediaCount`), `convert` (`ok`, `errorCode`, `quality`, `durationMs`, `bytes`, `width`, `height`), `download_mp4` (`ok`, `errorCode`, `bytes`), `apk_download`, and `rate_limited` (`route`, `code`). Each event includes a daily rotating 16-character `HMAC-SHA256` `visitor` hash.
+- **Deliberately never logged:** raw IP addresses, full X/Twitter URLs or post IDs, author handles, query strings, request bodies, or full `User-Agent` strings.
+- **Environment variables:**
+  - `VISITOR_HASH_SECRET` — HMAC secret stored in Secret Manager (`visitor-hash-secret`) and mounted on Cloud Run. If unset locally, the server generates an ephemeral random secret per process and logs one `WARNING`.
+  - `GOOGLE_CLOUD_PROJECT` — GCP project ID used to populate `logging.googleapis.com/trace` from `X-Cloud-Trace-Context` (omitted when unset).
+- **Dashboards & setup:** Reproducible setup scripts and dashboard configs live under `ops/observability/` (`setup.sh`, `dashboard.json`). View logs in **Logs Explorer** (`jsonPayload.type="analytics"`), daily unique visitors in **Log Analytics**, and metrics/alerts in **Cloud Monitoring**.
+
 ## Deploying to Cloud Run (Free Starter Tier)
 
-Before uploading with `--no-build --run-upload`, prune `devDependencies` so the archive stays well under the 250 MiB limit:
+Before uploading with `--no-build --run-upload`, prune `devDependencies` so the archive stays well under the 250 MiB limit (keeping `--update-secrets` and `--update-env-vars` so telemetry continues working across redeploys):
 
 ```bash
 npm prune --omit=dev
@@ -95,6 +109,8 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy x-gif-saver \
   --allow-unauthenticated \
   --max=1 \
   --no-cpu-boost \
+  --update-secrets=VISITOR_HASH_SECRET=visitor-hash-secret:latest \
+  --update-env-vars=GOOGLE_CLOUD_PROJECT=<PROJECT_ID> \
   --labels=managed-by=antigravity \
   --quiet
 ```
